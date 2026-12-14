@@ -1,111 +1,61 @@
 .topNav {
-  min-height: 60px;
   display: flex;
   flex: none;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px clamp(10px, 2vw, 24px);
-  background-color: var(--bg-panel);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  gap: 12px;
+  padding: 6px clamp(8px, 1.6vw, 24px);
+  background: #182233;
   border-bottom: 1px solid var(--border);
-  z-index: 100;
 }
 
 .logo {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
 }
 
 .logoIcon {
-  font-size: 24px;
+  font-size: 22px;
   color: var(--accent);
 }
 
 .logo h1 {
-  font-size: 18px;
-  font-weight: 600;
   margin: 0;
-  letter-spacing: 0.5px;
+  font-size: 18px;
+  font-weight: 650;
 }
 
-.modeSwitch {
-  display: flex;
-  background-color: rgba(0, 0, 0, 0.3);
-  padding: 4px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-}
-
-.modeBtn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-family: inherit;
-  font-size: 14px;
-  font-weight: 500;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.2s ease;
-}
-
-.modeBtn:hover {
-  color: var(--text-primary);
-}
-
-.modeBtn.active {
-  background-color: var(--accent);
-  color: #082033;
-}
-
-.resourcesBtn {
+.resources {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
   min-height: 44px;
-  padding: 6px 12px;
-  background: transparent;
-  color: var(--text-primary);
+  padding: 4px 12px;
   border: 1px solid var(--border);
   border-radius: 6px;
-  font-family: inherit;
-  font-weight: 500;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 550;
+  white-space: nowrap;
   cursor: pointer;
 }
 
-.resourcesBtn:hover,
-.resourcesBtn[aria-expanded="true"] {
-  background-color: rgba(255, 255, 255, 0.1);
+.resources:hover {
+  background: #24354c;
 }
 
-.resourcesBtn[aria-expanded="true"] {
+.resources[aria-expanded="true"] {
   border-color: var(--accent);
-  color: var(--accent);
+  background: #203c50;
+  color: #dcf5ff;
 }
 
-@media (max-width: 620px) {
-  .topNav {
-    display: grid;
-    grid-template-columns: 1fr auto;
-  }
-
-  .modeSwitch {
-    grid-column: 1 / -1;
-    grid-row: 2;
-  }
-
-  .modeBtn {
-    flex: 1;
-    justify-content: center;
-    min-height: 36px;
-    padding-inline: 4px;
-    font-size: 13px;
-  }
+.resources:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
+

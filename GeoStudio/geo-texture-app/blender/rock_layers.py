@@ -16,18 +16,9 @@ def linear_rgb(color):
     return tuple(c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in srgb)
 
 
-def rock_map_path(rock_id, name):
-    asset = ROCK_MATERIALS[rock_id]
-    extension = asset.get("mapFormats", {}).get(name, asset["format"])
-    return ROCK_MAPS / rock_id / f"{rock_id}_{name}.{extension}"
-
-
-def rock_maps_available(rock_id):
-    return all(rock_map_path(rock_id, name).is_file()
-               for name in ("BaseColor", "NormalGL", "Roughness"))
-
-
 def add_photo_rock(nodes, links, shader, uv, rock_id, offset):
+    folder = ROCK_MAPS / rock_id
+    asset = ROCK_MATERIALS[rock_id]
     if any(offset):
         shift = nodes.new("ShaderNodeVectorMath")
         shift.operation = "ADD"
@@ -37,8 +28,9 @@ def add_photo_rock(nodes, links, shader, uv, rock_id, offset):
 
     textures = {}
     for name in ("BaseColor", "NormalGL", "Roughness"):
+        extension = asset.get("mapFormats", {}).get(name, asset["format"])
         texture = nodes.new("ShaderNodeTexImage")
-        texture.image = bpy.data.images.load(str(rock_map_path(rock_id, name)), check_existing=True)
+        texture.image = bpy.data.images.load(str(folder / f"{rock_id}_{name}.{extension}"), check_existing=True)
         texture.image.colorspace_settings.name = "sRGB" if name == "BaseColor" else "Non-Color"
         links.new(uv, texture.inputs["Vector"])
         textures[name] = texture.outputs["Color"]
@@ -80,8 +72,7 @@ def rock_material(layer, rock_textures):
     shader.inputs["Base Color"].default_value = (*linear_rgb(layer["color"]), 1)
     shader.inputs["Roughness"].default_value = .15 if "⚡" in layer["name"] else .93
     rock_id = layer.get("rockMaterial")
-    # 贴图不入库。缺少 rock-material-study/maps/ 时保留图层纯色，不中断出图。
-    if rock_textures and rock_id in ROCK_MATERIALS and rock_maps_available(rock_id):
+    if rock_textures and rock_id in ROCK_MATERIALS:
         uv_node = nodes.new("ShaderNodeUVMap")
         uv_node.uv_map = "RockUV"
         add_photo_rock(nodes, links, shader, uv_node.outputs["UV"], rock_id, layer.get("rockTextureOffset", (0, 0)))

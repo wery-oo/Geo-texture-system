@@ -3,13 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "predev": "node scripts/fetch-rock-maps.mjs --optional",
-    "prebuild": "node scripts/fetch-rock-maps.mjs --optional",
-    "prestart": "node scripts/fetch-rock-maps.mjs --optional",
     "dev": "next dev --hostname 127.0.0.1 --port 3012",
     "build": "next build",
     "build:pages": "node scripts/build-pages.mjs",
-    "fetch:rock-maps": "node scripts/fetch-rock-maps.mjs",
     "start": "next start --hostname 127.0.0.1 --port 3012",
     "lint": "eslint",
     "test": "tsx --test src/lib/dem-processing.test.ts src/lib/terrain-footprint.test.ts src/lib/admin-shapefile.test.ts"
@@ -23,18 +19,18 @@
     "@types/three": "^0.184.0",
     "d3": "^7.9.0",
     "fflate": "^0.8.2",
+    "framer-motion": "^12.38.0",
     "geotiff": "^3.0.5",
     "lucide-react": "^1.14.0",
     "mapbox-gl": "^3.23.0",
+    "maplibre-gl": "5.24.1",
     "next": "16.2.4",
     "pbf": "^4.0.1",
     "proj4": "^2.23.0",
-    "proxy-from-env": "2.1.0",
     "react": "19.2.4",
     "react-dom": "19.2.4",
     "shpjs": "^6.2.0",
-    "three": "^0.184.0",
-    "undici": "6.29.2"
+    "three": "^0.184.0"
   },
   "devDependencies": {
     "@types/node": "^20",

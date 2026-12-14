@@ -3,14 +3,13 @@ import type { Position } from "geojson";
 
 type Bounds = TerrainBlockData["bounds"];
 export const hydroPalettes = {
-  estuary:{name:"珠江口 · 靛海",shore:"#73aeb7",sea:"#226980",lake:"#71aeb6",river:"#326f89",stream:"#6196a0"},
-  jade:{name:"北部湾 · 青瓷",shore:"#cbe5d9",sea:"#82bdb6",lake:"#a0d0c6",river:"#468992",stream:"#73a8a6"},
-  slate:{name:"鄱阳 · 烟蓝",shore:"#dbe7e4",sea:"#91afbf",lake:"#a6cbd1",river:"#527e98",stream:"#88a9b5"},
+  estuary: { name: "珠江口 · 靛海", color: "#397d92" },
+  jade: { name: "北部湾 · 青瓷", color: "#78b7b0" },
+  slate: { name: "鄱阳 · 烟蓝", color: "#82a5b8" },
 };
-type WaterColors = Omit<typeof hydroPalettes.estuary, "name">;
-export type WaterStyle = {sea:boolean; inland:boolean; palette:keyof typeof hydroPalettes | "custom"; customColors?: WaterColors};
-export function waterColors(style: WaterStyle): WaterColors {
-  return style.palette === "custom" ? style.customColors ?? hydroPalettes.estuary : hydroPalettes[style.palette];
+export type WaterStyle = { sea: boolean; inland: boolean; palette: keyof typeof hydroPalettes | "custom"; customColor?: string };
+export function waterColor(style: WaterStyle): string {
+  return style.palette === "custom" ? style.customColor ?? hydroPalettes.estuary.color : hydroPalettes[style.palette].color;
 }
 type Kind = NonNullable<TerrainWaterFeature["kind"]>;
 type Shapes = Record<Kind,Path2D[]>;
@@ -45,17 +44,17 @@ function getShapes(features:TerrainWaterFeature[],bounds:Bounds) {
   }
   shapes.set(features,result); return result;
 }
-function polygonMask(paths:Path2D[],w:number,h:number) {
+function polygonMask(paths:Path2D[],w:number,h:number,color?:string) {
   const mask=canvas(w,h),ctx=mask.getContext("2d")!;
+  if (color) ctx.fillStyle=color;
   ctx.scale(w,h);for(const p of paths) ctx.fill(p,"evenodd");
   return mask;
 }
 
 // Measure graphic distance to the mapped shore. The outer edge of the crop is open.
-function shoreWash(mask:HTMLCanvasElement, palette:WaterColors, rendered:boolean) {
-  const w=mask.width,h=mask.height,ctx=mask.getContext("2d")!;
-  const img=ctx.getImageData(0,0,w,h), dist=new Float32Array(w*h);
-  for(let i=0;i<dist.length;i++) dist[i]=img.data[i*4+3]<128?0:1e4;
+function shoreDistances(pixels: Uint8ClampedArray, w: number, h: number) {
+  const dist = new Float32Array(w*h);
+  for(let i=0;i<dist.length;i++) dist[i]=pixels[i*4+3]<128?0:Infinity;
   for(let y=0;y<h;y++) for(let x=0;x<w;x++){
     const i=y*w+x;
     if(x) dist[i]=Math.min(dist[i],dist[i-1]+1);
@@ -70,30 +69,71 @@ function shoreWash(mask:HTMLCanvasElement, palette:WaterColors, rendered:boolean
     if(x+1<w&&y+1<h) dist[i]=Math.min(dist[i],dist[i+w+1]+1.414);
     if(x&&y+1<h) dist[i]=Math.min(dist[i],dist[i+w-1]+1.414);
   }
-  const rgb=(v:string)=>[1,3,5].map(i=>parseInt(v.slice(i,i+2),16));
-  const near=rgb(palette.shore),off=rgb(palette.sea),radius=Math.max(w,h)*(rendered?.045:.008);
-  for(let i=0;i<dist.length;i++){
-    const t=Math.exp(-dist[i]/Math.max(1,radius))*(rendered?.94:.58);
-    for(let k=0;k<3;k++) img.data[i*4+k]=off[k]+(near[k]-off[k])*t;
-    img.data[i*4+3]=255;
+  return dist;
+}
+
+function shadeWater(mask: HTMLCanvasElement, color: string) {
+  const { width, height } = mask;
+  const context = mask.getContext("2d")!;
+  const image = context.getImageData(0, 0, width, height);
+  const distances = shoreDistances(image.data, width, height);
+  const visited = new Uint8Array(distances.length);
+  const queue = new Uint32Array(distances.length);
+  const rgb = [1, 3, 5].map(offset => parseInt(color.slice(offset, offset + 2), 16));
+  const shortSide = Math.min(width, height);
+  const minInlandDistance = Math.max(2, shortSide * 0.014);
+  const transitionWidth = Math.max(1, shortSide * 0.026);
+  const gradientWidth = Math.max(1, shortSide * 0.035);
+
+  // Use each connected water area's broadest part to fade in the shading.
+  for (let start = 0; start < distances.length; start++) {
+    if (visited[start] || distances[start] === 0) continue;
+
+    let end = 1;
+    let maxDistance = 0;
+    visited[start] = 1;
+    queue[0] = start;
+    for (let next = 0; next < end; next++) {
+      const index = queue[next];
+      const x = index % width;
+      maxDistance = Math.max(maxDistance, distances[index]);
+      if (x > 0) enqueue(index - 1);
+      if (x < width - 1) enqueue(index + 1);
+      if (index >= width) enqueue(index - width);
+      if (index + width < distances.length) enqueue(index + width);
+    }
+
+    const strength = Math.max(0, Math.min(1, (maxDistance - minInlandDistance) / transitionWidth));
+    for (let next = 0; next < end; next++) {
+      const index = queue[next];
+      const falloff = Math.exp(-(distances[index] - 1) / gradientWidth);
+      const tone = strength * (0.52 * falloff - 0.28);
+      const target = tone > 0 ? 255 : 0;
+      const alpha = Math.abs(tone);
+      for (let channel = 0; channel < 3; channel++) {
+        image.data[index * 4 + channel] = rgb[channel] + (target - rgb[channel]) * alpha;
+      }
+    }
+
+    function enqueue(index: number) {
+      if (visited[index] || distances[index] === 0) return;
+      visited[index] = 1;
+      queue[end++] = index;
+    }
   }
-  ctx.putImageData(img,0,0);
+  // The high-resolution mask supplies the true edge, including island holes.
+  for (let i = 0; i < distances.length; i++) {
+    image.data[i * 4 + 3] = distances[i] > 0 ? 255 : 0;
+  }
+  context.putImageData(image, 0, 0);
 }
 export function drawAtlasWater(data:TerrainBlockData,style:WaterStyle,w:number,h:number,rendered:boolean) {
   const layer=canvas(w,h),ctx=layer.getContext("2d")!;
   if(!data.waterFeatures?.length || (!style.sea && !style.inland)) return layer;
-  const p=getShapes(data.waterFeatures,data.bounds),colors=waterColors(style);
-  if(style.sea && p.ocean.length){
-    const scale=Math.min(1,640/Math.max(w,h));
-    const wash=polygonMask(p.ocean,Math.max(1,Math.round(w*scale)),Math.max(1,Math.round(h*scale)));
-    shoreWash(wash,colors,rendered);
-    ctx.drawImage(wash,0,0,w,h);
-    ctx.globalCompositeOperation="destination-in";ctx.drawImage(polygonMask(p.ocean,w,h),0,0);
-    ctx.globalCompositeOperation="source-over";
-  }
+  const p=getShapes(data.waterFeatures,data.bounds),color=waterColor(style);
   if(style.inland) {
-    ctx.scale(w,h);ctx.fillStyle=colors.lake;
-    for(const lake of p.lake) ctx.fill(lake,"evenodd");
+    ctx.save();
+    ctx.scale(w,h);
     ctx.lineCap="round";ctx.lineJoin="round";
     const pen=Math.max(w,h)/Math.sqrt(w*h)/1200;
     for(const kind of ["stream","river"] as const) {
@@ -102,9 +142,22 @@ export function drawAtlasWater(data:TerrainBlockData,style:WaterStyle,w:number,h
         ctx.strokeStyle="rgba(238,243,226,.65)";ctx.lineWidth=width+pen*.85;
         for(const line of p[kind]) ctx.stroke(line);
       }
-      ctx.strokeStyle=colors[kind];ctx.lineWidth=width;
+      ctx.strokeStyle=color;ctx.lineWidth=width;
       for(const line of p[kind]) ctx.stroke(line);
     }
+    ctx.restore();
+  }
+  const areas = [...(style.sea ? p.ocean : []), ...(style.inland ? p.lake : [])];
+  if (areas.length) {
+    const scale = Math.min(1, 640 / Math.max(w, h));
+    const wash = polygonMask(areas, Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)));
+    shadeWater(wash, color);
+    const surface = polygonMask(areas, w, h, color);
+    const surfaceContext = surface.getContext("2d")!;
+    surfaceContext.resetTransform();
+    surfaceContext.globalCompositeOperation = "source-atop";
+    surfaceContext.drawImage(wash, 0, 0, w, h);
+    ctx.drawImage(surface, 0, 0);
   }
   return layer;
 }

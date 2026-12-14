@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { NextResponse } from "next/server";
 
-const textureDir = path.resolve(process.cwd(), "..", "..", "rock_legend_vectors", "png_crops");
+const textureDir = path.resolve(process.cwd(), "..", "rock_legend_vectors", "png_crops");
 const allowedFileName = /^legend_\d{2}_[a-z0-9_]+\.png$/;
 
 export async function GET(

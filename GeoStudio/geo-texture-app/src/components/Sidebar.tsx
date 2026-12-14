@@ -23,6 +23,7 @@ const lithologyByCategory = lithologyData.reduce((groups, item) => {
 interface SidebarProps {
   open: boolean;
   svgMode: boolean;
+  onToggleSvgMode: () => void;
   selectedEra: string | null;
   onSelectEra: (era: string) => void;
   selectedLithology: string | null;
@@ -32,6 +33,7 @@ interface SidebarProps {
 export default function Sidebar({
   open,
   svgMode,
+  onToggleSvgMode,
   selectedEra,
   onSelectEra,
   selectedLithology,
@@ -46,6 +48,9 @@ export default function Sidebar({
 
   return (
     <aside className={styles.sidebar} id="geology-resources" aria-label="地质资源" hidden={!open}>
+      <button type="button" className={styles.svgTool} onClick={onToggleSvgMode}>
+        {svgMode ? "返回地图" : "本地 SVG 填色"}
+      </button>
       <div className={styles.tabs} role="group" aria-label="资源类别">
         {resourceSections.map(({ id, label }) => (
           <button key={id} type="button" className={styles.tabBtn}

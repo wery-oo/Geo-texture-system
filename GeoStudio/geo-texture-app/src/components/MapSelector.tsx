@@ -2,19 +2,19 @@
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import styles from "./MapSelector.module.css";
-import { PenTool, Map as MapIcon, RefreshCw, Download, Square } from "lucide-react";
+import { Map as MapIcon, RefreshCw, Square } from "lucide-react";
 import mapboxgl from "mapbox-gl";
 import "mapbox-gl/dist/mapbox-gl.css";
-import MapboxDraw from "@mapbox/mapbox-gl-draw";
-import "@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css";
-import * as d3 from "d3";
+import type { Map as MapLibreMap } from "maplibre-gl";
+import "maplibre-gl/dist/maplibre-gl.css";
 import type { Feature, Polygon } from "geojson";
 import AdminAreaPanel from "./AdminAreaPanel";
 import type { AdminArea } from "../lib/admin-boundaries";
 import { buildTerrainCut, isTerrainFootprint, normalizeTerrainFootprint, type TerrainFootprint } from "../lib/terrain-footprint";
 import { getThicknessRange } from "../lib/section-thickness";
 import { loadSelectionVectors, waterCredit } from "../lib/hydro-data";
-import { getSelectionDem, surfaceGrids } from "../lib/surface-dem";
+import { getSelectionDem, mapzenTerrariumUrl, surfaceGrids } from "../lib/surface-dem";
+import { createGlobeAtmosphere } from "../lib/orbital-globe";
 import { demElevationRange, demSampling, demSamplingLabel, minimumDemReliefMeters } from "../lib/dem-processing";
 import { buildEsriImagery, type ImageryTileProgress } from "../lib/esri-imagery";
 import { rockMaterials, rockTextureForLithology, type RockMaterialId } from "../lib/rock-materials";
@@ -48,6 +48,22 @@ interface OverpassResponse {
   elements?: OverpassElement[];
 }
 
+type GeographicPoint = { lng: number; lat: number };
+type SelectionMouseEvent = { lngLat: GeographicPoint };
+
+interface SelectionMapEvents {
+  (type: "style.load" | "idle", listener: () => void): unknown;
+  (type: "mousedown" | "mousemove" | "mouseup", listener: (event: SelectionMouseEvent) => void): unknown;
+  (type: "click", layer: string, listener: (event: { features?: Array<{ properties: Record<string, unknown> }> }) => void): unknown;
+}
+
+export type SelectionMap = Omit<mapboxgl.Map | MapLibreMap, "getSource" | "on" | "off" | "queryTerrainElevation"> & {
+  getSource(id: string): unknown;
+  on: SelectionMapEvents;
+  off: SelectionMapEvents;
+  queryTerrainElevation(position: [number, number], options?: { exaggerated: boolean }): number | null | undefined;
+};
+
 const fallbackAgeColors = {
   quaternary: "#FFFF4D",
   cretaceous: "#80FF4D",
@@ -59,7 +75,7 @@ function clamp(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max);
 }
 
-function setMapCursor(mapInstance: mapboxgl.Map, cursor: string) {
+function setMapCursor(mapInstance: SelectionMap, cursor: string) {
   const canvas = mapInstance.getCanvas();
   if (canvas) canvas.style.cursor = cursor;
 }
@@ -71,6 +87,10 @@ const maxSatelliteTextureSize = 1280;
 const minSatelliteTextureSize = 320;
 const defaultSurfaceTextureStyle = "bag326/cluwjr06f002o01pphuck9mrm";
 const defaultGridBaseTextureStyle = "mapbox/outdoors-v12";
+const openMapPreview = process.env.NODE_ENV === "development";
+const mapboxToken = openMapPreview ? undefined : process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
+const globeMinZoom = (width: number, height: number) =>
+  clamp(Math.log2(Math.min(width, height) / 192), 0, 4);
 const chinaStartCenters: Array<[number, number]> = [
   [116.4074, 39.9042],
   [121.4737, 31.2304],
@@ -376,7 +396,7 @@ function localizeGeologicName(name?: string) {
     .join(" / ");
 }
 
-const createSelectionFeature = (start: mapboxgl.LngLat, end: mapboxgl.LngLat): Feature<Polygon> => {
+const createSelectionFeature = (start: GeographicPoint, end: GeographicPoint): Feature<Polygon> => {
   const west = Math.min(start.lng, end.lng);
   const east = Math.max(start.lng, end.lng);
   const south = Math.min(start.lat, end.lat);
@@ -529,13 +549,17 @@ async function fetchOsmWaterFeatures(bounds: TerrainBlockData["bounds"]): Promis
   return [];
 }
 
-export default function MapSelector() {
-  const [adminOpen, setAdminOpen] = useState(false);
-  const [isDrawing, setIsDrawing] = useState(false);
-  const [isSelectingBlock, setIsSelectingBlock] = useState(false);
-  const [hasDrawnLine, setHasDrawnLine] = useState(false);
-  const [hasProfile, setHasProfile] = useState(false);
-  const [isEstimating, setIsEstimating] = useState(false);
+type MapTool = "rectangle" | "admin" | null;
+
+interface MapSelectorProps {
+  onSelectArea: () => void;
+}
+
+export default function MapSelector({ onSelectArea }: MapSelectorProps) {
+  const [mapTool, setMapTool] = useState<MapTool>(null);
+  const [returnToMap, setReturnToMap] = useState(true);
+  const adminOpen = mapTool === "admin";
+  const isSelectingBlock = mapTool === "rectangle";
   const [isRenderingBlock, setIsRenderingBlock] = useState(false);
   const [imageryProgress, setImageryProgress] = useState<ImageryTileProgress>();
   const [terrainError, setTerrainError] = useState("");
@@ -543,212 +567,88 @@ export default function MapSelector() {
   const imageryRequest = useRef<AbortController | null>(null);
   useEffect(() => () => imageryRequest.current?.abort(), []);
   const [terrainBlock, setTerrainBlock] = useState<TerrainBlockData | null>(null);
-  const [profileHeight, setProfileHeight] = useState<number | null>(null);
-  const [returnToMap, setReturnToMap] = useState(false);
-  const [showContours, setShowContours] = useState(false);
-  const d3Container = useRef<SVGSVGElement>(null);
+  const [mapError, setMapError] = useState(openMapPreview || mapboxToken?.startsWith("pk.") ? "" : "请配置 Mapbox 公开令牌。");
+  const [mapReady, setMapReady] = useState(false);
   const mapContainer = useRef<HTMLDivElement>(null);
-  const map = useRef<mapboxgl.Map | null>(null);
-  const draw = useRef<MapboxDraw | null>(null);
-  const rectangleStart = useRef<mapboxgl.LngLat | null>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const draggingDivider = useRef(false);
+  const map = useRef<SelectionMap | null>(null);
+  const rectangleStart = useRef<GeographicPoint | null>(null);
 
   useEffect(() => {
-    const token = process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
-    if (!token || !mapContainer.current || map.current) return;
-
-    mapboxgl.accessToken = token;
-    const startView = getRandomChinaStartView();
-
-    map.current = new mapboxgl.Map({
-      container: mapContainer.current,
-      style: "mapbox://styles/mapbox/outdoors-v12",
-      center: startView.center,
-      zoom: startView.zoom,
-    });
-
-    const mapResize = new ResizeObserver(([entry]) => {
-      if (entry.contentRect.width && entry.contentRect.height) map.current?.resize();
-    });
-    mapResize.observe(mapContainer.current);
-
-    map.current.addControl(new mapboxgl.NavigationControl(), "top-right");
-
-    draw.current = new MapboxDraw({
-      displayControlsDefault: false,
-      controls: {
-        line_string: true,
-        trash: true
-      },
-      defaultMode: 'simple_select',
-      styles: [
-        {
-          id: 'gl-draw-line',
-          type: 'line',
-          filter: ['all', ['==', '$type', 'LineString'], ['!=', 'mode', 'static']],
-          layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: { 'line-color': '#003153', 'line-dasharray': [0.2, 2], 'line-width': 4 }
-        },
-        {
-          id: 'gl-draw-line-static',
-          type: 'line',
-          filter: ['all', ['==', '$type', 'LineString'], ['==', 'mode', 'static']],
-          layout: { 'line-cap': 'round', 'line-join': 'round' },
-          paint: { 'line-color': '#003153', 'line-width': 4 }
-        },
-        {
-          id: 'gl-draw-point',
-          type: 'circle',
-          filter: ['all', ['==', '$type', 'Point'], ['!=', 'meta', 'midpoint']],
-          paint: { 'circle-radius': 6, 'circle-color': '#003153', 'circle-stroke-width': 2, 'circle-stroke-color': '#fff' }
-        },
-        {
-          id: 'gl-draw-polygon-and-line-vertex-halo-active',
-          type: 'circle',
-          filter: ['all', ['==', 'meta', 'vertex'], ['==', '$type', 'Point'], ['!=', 'mode', 'static']],
-          paint: { 'circle-radius': 8, 'circle-color': '#FFF' }
-        },
-        {
-          id: 'gl-draw-polygon-and-line-vertex-active',
-          type: 'circle',
-          filter: ['all', ['==', 'meta', 'vertex'], ['==', '$type', 'Point'], ['!=', 'mode', 'static']],
-          paint: { 'circle-radius': 6, 'circle-color': '#003153' }
-        }
-      ]
-    });
-
-    map.current.addControl(draw.current);
-
-    map.current.on('load', () => {
-      const mapInstance = map.current!;
-      mapInstance.addSource('mapbox-dem', {
-        'type': 'raster-dem',
-        'url': 'mapbox://mapbox.mapbox-terrain-dem-v1',
-        'tileSize': 512,
-        'maxzoom': 14
-      });
-      mapInstance.setTerrain({ 'source': 'mapbox-dem', 'exaggeration': 1 });
-
-      // Mapbox Terrain v2 矢量等高线（默认隐藏，由「等高线」开关控制）
-      mapInstance.addSource('contour-terrain', {
-        type: 'vector',
-        url: 'mapbox://mapbox.mapbox-terrain-v2',
-      });
-      // 首曲线（全部等高线）
-      mapInstance.addLayer({
-        id: 'contour-lines',
-        type: 'line',
-        source: 'contour-terrain',
-        'source-layer': 'contour',
-        layout: { visibility: 'none', 'line-join': 'round', 'line-cap': 'round' },
-        paint: {
-          'line-color': '#8a5a2b',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 0.4, 16, 1.0],
-          'line-opacity': 0.5,
-        },
-      });
-      // 计曲线（每 5 条加粗：index >= 5）
-      mapInstance.addLayer({
-        id: 'contour-index',
-        type: 'line',
-        source: 'contour-terrain',
-        'source-layer': 'contour',
-        filter: ['>=', ['get', 'index'], 5],
-        layout: { visibility: 'none', 'line-join': 'round', 'line-cap': 'round' },
-        paint: {
-          'line-color': '#6b3f1d',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 0.9, 16, 2.0],
-          'line-opacity': 0.85,
-        },
-      });
-      // 计曲线上的高程标注（ele 字段，米）
-      mapInstance.addLayer({
-        id: 'contour-labels',
-        type: 'symbol',
-        source: 'contour-terrain',
-        'source-layer': 'contour',
-        filter: ['>=', ['get', 'index'], 5],
-        layout: {
-          visibility: 'none',
-          'symbol-placement': 'line',
-          'text-field': ['concat', ['to-string', ['get', 'ele']], ' m'],
-          'text-size': 11,
-          'text-font': ['DIN Offc Pro Medium', 'Arial Unicode MS Regular'],
-          'symbol-spacing': 300,
-        },
-        paint: {
-          'text-color': '#5a3416',
-          'text-halo-color': '#ffffff',
-          'text-halo-width': 1.4,
-        },
-      });
-    });
-
-    return () => {
-      mapResize.disconnect();
-      if (map.current) {
-        map.current.remove();
-        map.current = null;
+    const container = mapContainer.current;
+    if (!container || (!openMapPreview && !mapboxToken?.startsWith("pk."))) return;
+    let disposed = false;
+    let previewMap: MapLibreMap | undefined;
+    const mapResize = new ResizeObserver(([{ contentRect: { width, height } }]) => {
+      if (width && height) {
+        map.current?.resize();
+        previewMap?.setMinZoom(globeMinZoom(width, height));
       }
+    });
+    async function openMap(container: HTMLDivElement) {
+      const startView = getRandomChinaStartView();
+      if (openMapPreview) {
+        const { Map, NavigationControl } = await import("maplibre-gl");
+        if (disposed) return;
+        const libreMap = new Map({
+          container, ...startView, minZoom: globeMinZoom(container.clientWidth, container.clientHeight),
+          style: "https://tiles.openfreemap.org/styles/liberty",
+        });
+        previewMap = libreMap;
+        map.current = libreMap;
+        libreMap.addControl(new NavigationControl(), "top-right");
+        libreMap.on("style.load", () => {
+          libreMap.setProjection({ type: ["interpolate", ["linear"], ["zoom"], 5, "vertical-perspective", 6, "mercator"] });
+        });
+        libreMap.on("error", () => {
+          if (!libreMap.getStyle()?.sources) setMapError("OpenFreeMap 底图读取失败，请检查网络后刷新。");
+        });
+        libreMap.on("load", () => {
+          setMapError("");
+          libreMap.addSource("mapzen-terrain", {
+            type: "raster-dem", tiles: [`${mapzenTerrariumUrl}/{z}/{x}/{y}.png`],
+            tileSize: 256, maxzoom: 15, encoding: "terrarium",
+            attribution: '<a href="https://registry.opendata.aws/terrain-tiles/">Mapzen Terrain Tiles</a>',
+          });
+          const labelLayer = libreMap.getStyle().layers.find(layer => layer.type === "line" || layer.type === "symbol");
+          libreMap.addLayer({
+            id: "mapzen-hillshade", type: "hillshade", source: "mapzen-terrain",
+            paint: { "hillshade-exaggeration": 0.4, "hillshade-shadow-color": "#414c38" },
+          }, labelLayer?.id);
+          libreMap.setTerrain({ source: "mapzen-terrain", exaggeration: 1 });
+          libreMap.addLayer(createGlobeAtmosphere());
+        });
+      } else {
+        const mapInstance = new mapboxgl.Map({
+          container, ...startView, style: `mapbox://styles/${defaultGridBaseTextureStyle}`, accessToken: mapboxToken,
+        });
+        map.current = mapInstance;
+        mapInstance.addControl(new mapboxgl.NavigationControl(), "top-right");
+        mapInstance.on("error", ({ error }) => {
+          const { status, url } = error as Error & { status?: number; url?: string };
+          if ((status === 401 || status === 403) && url?.startsWith("https://api.mapbox.com/")) {
+            setMapError(`Mapbox 拒绝了地图访问（HTTP ${status}）。请检查账号和公开令牌。`);
+          } else if (!mapInstance.getStyle()) {
+            setMapError("Mapbox 底图读取失败，请检查网络后刷新。");
+          }
+        });
+        mapInstance.on("load", () => {
+          mapInstance.addSource("mapbox-dem", { type: "raster-dem", url: "mapbox://mapbox.mapbox-terrain-dem-v1", tileSize: 512, maxzoom: 14 });
+          mapInstance.setTerrain({ source: "mapbox-dem", exaggeration: 1 });
+        });
+      }
+      mapResize.observe(container);
+      setMapReady(true);
+    }
+    void openMap(container).catch(() => {
+      if (!disposed) setMapError("地图初始化失败，请刷新后重试。");
+    });
+    return () => {
+      disposed = true;
+      mapResize.disconnect();
+      map.current?.remove();
+      map.current = null;
     };
   }, []);
-
-  // 切换 Mapbox 矢量等高线图层的显隐
-  useEffect(() => {
-    const mapInstance = map.current;
-    if (!mapInstance) return;
-    const apply = () => {
-      const visibility = showContours ? "visible" : "none";
-      ["contour-lines", "contour-index", "contour-labels"].forEach((id) => {
-        if (mapInstance.getLayer(id)) mapInstance.setLayoutProperty(id, "visibility", visibility);
-      });
-    };
-    if (mapInstance.isStyleLoaded() && mapInstance.getLayer("contour-lines")) {
-      apply();
-    } else {
-      mapInstance.once("idle", apply);
-    }
-  }, [showContours]);
-
-  useEffect(() => {
-    if (!draw.current || !map.current) return;
-
-    if (isDrawing) {
-      draw.current.deleteAll(); // Clear previous line
-      draw.current.changeMode("draw_line_string");
-    } else {
-      draw.current.changeMode("simple_select");
-    }
-
-    const handleMapClick = () => {
-      if (!isDrawing || !draw.current) return;
-      const features = draw.current.getAll().features;
-      if (features.length > 0) {
-        const activeFeature = features[0];
-        if (activeFeature.geometry.type === 'LineString') {
-          // In draw_line_string mode, the array contains clicked points + cursor position.
-          // When user clicks the 2nd point, the array has [start, end, cursor].
-          if (activeFeature.geometry.coordinates.length >= 3) {
-            const coords = activeFeature.geometry.coordinates.slice(0, 2);
-            activeFeature.geometry.coordinates = coords;
-            draw.current.add(activeFeature);
-            draw.current.changeMode('simple_select');
-            setIsDrawing(false);
-            setHasDrawnLine(true);
-          }
-        }
-      }
-    };
-
-    map.current.on('click', handleMapClick);
-
-    return () => {
-      if (map.current) {
-        map.current.off('click', handleMapClick);
-      }
-    };
-  }, [isDrawing]);
 
   const ensureSelectionLayers = useCallback(() => {
     if (!map.current) return;
@@ -839,7 +739,7 @@ export default function MapSelector() {
     };
   }, []);
 
-  const buildTerrainBlock = useCallback(async (start: mapboxgl.LngLat, end: mapboxgl.LngLat,
+  const buildTerrainBlock = useCallback(async (start: GeographicPoint, end: GeographicPoint,
     admin?: { footprint: TerrainFootprint; source: string }) => {
     const request = ++terrainRequest.current;
     imageryRequest.current?.abort();
@@ -849,8 +749,17 @@ export default function MapSelector() {
     setIsRenderingBlock(true);
     setImageryProgress(undefined);
     setTerrainError("");
-    setHasProfile(false);
     setTerrainBlock(null);
+
+    // Paint the status before synchronous boundary and elevation sampling.
+    await new Promise<void>(resolve => {
+      const timeout = window.setTimeout(resolve, 100);
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        window.clearTimeout(timeout);
+        resolve();
+      }));
+    });
+    if (imageryController.signal.aborted) return;
 
     const west = Math.min(start.lng, end.lng);
     const east = Math.max(start.lng, end.lng);
@@ -872,7 +781,7 @@ export default function MapSelector() {
         west + (east - west) * col / (cols - 1), north - (north - south) * row / (rows - 1),
       ], { exaggerated: false }) ?? NaN),
     );
-    const token = process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
+    const token = mapboxToken;
     const [geology, hydrography, esriImagery, demResult] = await Promise.all([
       inferTerrainLayers(bounds),
       loadSelectionVectors(bounds,AbortSignal.timeout(12000))
@@ -904,21 +813,9 @@ export default function MapSelector() {
     }
     const mapboxSurfaceTextureUrl = buildMapboxStaticTextureUrl(
       bounds,
-      process.env.NEXT_PUBLIC_MAPBOX_TOKEN,
+      token,
       process.env.NEXT_PUBLIC_MAPBOX_SURFACE_STYLE,
     );
-    const gridBaseTextureUrl = buildMapboxStaticTextureUrl(
-      bounds,
-      process.env.NEXT_PUBLIC_MAPBOX_TOKEN,
-      defaultGridBaseTextureStyle,
-    );
-    const gridBaseTexture = gridBaseTextureUrl ? {
-      id: "mapbox-outdoors-grid-base",
-      label: "Mapbox 地图",
-      url: gridBaseTextureUrl,
-      attribution: "© Mapbox © OpenStreetMap",
-      provider: "mapbox" as const,
-    } : undefined;
     const surfaceTextures: SurfaceTextureOption[] = [
       ...(esriImagery?.url ? [{
         id: "esri",
@@ -940,7 +837,7 @@ export default function MapSelector() {
     const surfaceGrid = demResult?.grid;
     const block: TerrainBlockData = {
       elevations,
-      demAttribution: `DEM: ${demResult?.source ?? "Mapbox 预览瓦片"} · ${demSamplingLabel(bounds, rows, cols)}`,
+      demAttribution: `DEM: ${demResult?.source ?? (openMapPreview ? "Mapzen 预览瓦片" : "Mapbox 预览瓦片")} · ${demSamplingLabel(bounds, rows, cols)}`,
       bounds,
       footprint: admin?.footprint,
       footprintSource: admin?.source,
@@ -953,7 +850,6 @@ export default function MapSelector() {
       surfaceAttribution: defaultSurfaceTexture?.attribution,
       surfaceTextures,
       esriTileProgress: esriImagery?.progress,
-      gridBaseTexture,
       waterFeatures:hydrography.features, waterSource:hydrography.source,
       urban:hydrography.urban,
       settlements:hydrography.settlements,
@@ -962,17 +858,15 @@ export default function MapSelector() {
     setTerrainBlock(block);
     setReturnToMap(false);
     setIsRenderingBlock(false);
-  }, [inferTerrainLayers]);
+  }, [inferTerrainLayers, setReturnToMap]);
 
   const buildAdminTerrainBlock = useCallback((area: AdminArea) => {
     if (area.geometry.type === "Point") return;
     const { west, south, east, north } = area.bounds;
     const footprint = normalizeTerrainFootprint(area.geometry, area.bounds);
     if (!isTerrainFootprint(footprint)) throw Error("区界过于复杂或坐标有误，可分区后再生成地块。");
-    const start = new mapboxgl.LngLat(west, south);
-    const end = new mapboxgl.LngLat(east, north);
-    setIsDrawing(false);
-    setIsSelectingBlock(false);
+    const start = { lng: west, lat: south };
+    const end = { lng: east, lat: north };
     ensureSelectionLayers();
     const selection = map.current?.getSource(selectionSourceId) as mapboxgl.GeoJSONSource | undefined;
     selection?.setData({ type: "Feature", geometry: area.geometry, properties: {} });
@@ -988,28 +882,27 @@ export default function MapSelector() {
       return;
     }
 
-    draw.current?.changeMode("simple_select");
     setMapCursor(currentMap, "crosshair");
 
-    const handleMouseDown = (event: mapboxgl.MapMouseEvent) => {
+    const handleMouseDown = (event: SelectionMouseEvent) => {
       ensureSelectionLayers();
       rectangleStart.current = event.lngLat;
       currentMap.dragPan.disable();
       updateSelectionRectangle(createSelectionFeature(event.lngLat, event.lngLat));
     };
 
-    const handleMouseMove = (event: mapboxgl.MapMouseEvent) => {
+    const handleMouseMove = (event: SelectionMouseEvent) => {
       if (!rectangleStart.current) return;
       updateSelectionRectangle(createSelectionFeature(rectangleStart.current, event.lngLat));
     };
 
-    const handleMouseUp = (event: mapboxgl.MapMouseEvent) => {
+    const handleMouseUp = (event: SelectionMouseEvent) => {
       if (!rectangleStart.current) return;
       const start = rectangleStart.current;
       rectangleStart.current = null;
       currentMap.dragPan.enable();
       setMapCursor(currentMap, "");
-      setIsSelectingBlock(false);
+      setMapTool(null);
       ensureSelectionLayers();
       updateSelectionRectangle(createSelectionFeature(start, event.lngLat));
       void buildTerrainBlock(start, event.lngLat);
@@ -1023,432 +916,67 @@ export default function MapSelector() {
       currentMap.off("mousedown", handleMouseDown);
       currentMap.off("mousemove", handleMouseMove);
       currentMap.off("mouseup", handleMouseUp);
+      rectangleStart.current = null;
       currentMap.dragPan.enable();
       setMapCursor(currentMap, "");
     };
-  }, [buildTerrainBlock, ensureSelectionLayers, isSelectingBlock, updateSelectionRectangle]);
-
-  const generateProfile = async () => {
-    terrainRequest.current += 1;
-    imageryRequest.current?.abort();
-    setIsRenderingBlock(false);
-    setTerrainError("");
-    setIsDrawing(false);
-    setTerrainBlock(null);
-    setIsEstimating(true);
-
-    const elevationData: number[] = [];
-    let geologicUnits: MacrostratUnit[] = [];
-
-    if (draw.current && map.current) {
-      const features = draw.current.getAll().features;
-      if (features.length > 0 && features[0].geometry.type === 'LineString') {
-        const coords = features[0].geometry.coordinates;
-        const start = coords[0];
-        const end = coords[coords.length - 1];
-
-        const numPoints = 60;
-        for (let i = 0; i <= numPoints; i++) {
-          const t = i / numPoints;
-          const lng = start[0] + (end[0] - start[0]) * t;
-          const lat = start[1] + (end[1] - start[1]) * t;
-          const elevation = map.current.queryTerrainElevation([lng, lat]) || 0;
-          elevationData.push(elevation);
-        }
-
-        try {
-          const midLng = (start[0] + end[0]) / 2;
-          const midLat = (start[1] + end[1]) / 2;
-          const response = await fetch(`https://macrostrat.org/api/v2/geologic_units/map?lat=${midLat}&lng=${midLng}`);
-          const data = await response.json();
-          if (data && data.success && data.success.data) {
-            geologicUnits = data.success.data;
-          }
-        } catch (e) {
-          console.error("Failed to fetch macrostrat data", e);
-        }
-      }
-    }
-
-    setTimeout(() => {
-      setIsEstimating(false);
-      setHasProfile(true);
-      renderD3Profile(elevationData, geologicUnits);
-    }, 500); // Shorter timeout since fetch already took time
-  };
-
-  const renderD3Profile = (elevations: number[] = [], geologicUnits: MacrostratUnit[] = []) => {
-    if (!d3Container.current) return;
-
-    const svg = d3.select(d3Container.current);
-    svg.selectAll("*").remove();
-
-    const width = 800;
-    const height = 350;
-
-    svg.attr("viewBox", `0 0 ${width} ${height}`);
-
-    // Create a beautiful border/background
-    svg.append("rect")
-      .attr("width", width)
-      .attr("height", height)
-      .attr("fill", "#f8f9fa")
-      .attr("stroke", "#333")
-      .attr("stroke-width", 2);
-
-    // Dynamic Geological structural data points
-    let topoPoints: { x: number, y: number }[] = [];
-
-    if (elevations && elevations.length > 0) {
-      const validElevs = elevations.filter(e => e > 0);
-      const minElev = validElevs.length > 0 ? Math.min(...validElevs) : 0;
-      const maxElev = validElevs.length > 0 ? Math.max(...validElevs) : 100;
-      const elevRange = Math.max(maxElev - minElev, 1);
-
-      topoPoints = elevations.map((elev, i) => {
-        const x = (i / (elevations.length - 1)) * width;
-        // Project elevation to Y coordinates (SVG y goes down, so max elev is smaller y)
-        // Ensure minimum elevation maps to y=140, maximum to y=40
-        const y = elev > 0 ? 140 - ((elev - minElev) / elevRange) * 100 : 100;
-        return { x, y };
-      });
-    } else {
-      const pts = [0, 100, 250, 400, 550, 700, 800];
-      const topo = [70, 50, 110, 80, 130, 70, 80];
-      topoPoints = pts.map((x, i) => ({ x, y: topo[i] }));
-    }
-
-    // Generate layers that follow topography with tectonic folding
-    const layer1Data = topoPoints.map(p => {
-      const foldOffset = Math.sin(p.x / 100) * 20;
-      return { x: p.x, y0: p.y + 70 + foldOffset, y1: p.y };
-    });
-
-    const layer2Data = topoPoints.map(p => {
-      const foldOffset = Math.sin(p.x / 100) * 20;
-      const foldOffset2 = Math.sin(p.x / 130 + 1) * 35;
-      return { x: p.x, y0: p.y + 150 + foldOffset2, y1: p.y + 70 + foldOffset };
-    });
-
-    const layer3Data = topoPoints.map(p => {
-      const foldOffset2 = Math.sin(p.x / 130 + 1) * 35;
-      const foldOffset3 = Math.sin(p.x / 160 + 2) * 50;
-      return { x: p.x, y0: p.y + 240 + foldOffset3, y1: p.y + 150 + foldOffset2 };
-    });
-
-    const layer4Data = topoPoints.map(p => {
-      const foldOffset3 = Math.sin(p.x / 160 + 2) * 50;
-      return { x: p.x, y0: height + 50, y1: p.y + 240 + foldOffset3 };
-    });
-
-    const areaGen = d3.area<{ x: number, y0: number, y1: number }>()
-      .x(d => d.x)
-      .y0(d => d.y0)
-      .y1(d => d.y1)
-      .curve(d3.curveCatmullRom.alpha(0.5));
-
-    const drawLayer = (data: { x: number, y0: number, y1: number }[], color: string, pattern: string) => {
-      const g = svg.append("g");
-
-      // Color fill
-      g.append("path")
-        .datum(data)
-        .attr("d", areaGen)
-        .attr("fill", color)
-        .attr("stroke", "#222")
-        .attr("stroke-width", 1.5);
-
-      // Pattern overlay
-      g.append("path")
-        .datum(data)
-        .attr("d", areaGen)
-        .attr("fill", `url(#${pattern})`)
-        .style("mix-blend-mode", "multiply")
-        .style("opacity", 0.7);
-    };
-
-    const getLayerInfo = (index: number) => {
-      // Top layer from real API data
-      if (geologicUnits && geologicUnits.length > 0 && index === 0) {
-        const unit = geologicUnits[0];
-        const ageName = localizeGeologicName(unit.best_int_name);
-        const lith = (unit.lith || "").toLowerCase();
-        let lithName = "岩层";
-        let pattern = "pattern-1";
-
-        if (lith.includes("metamorphic") || lith.includes("gneiss") || lith.includes("schist")) {
-          lithName = "变质岩/片麻岩"; pattern = "pattern-73"; // Metamorphic
-        } else if (lith.includes("granite") || lith.includes("intrusive") || lith.includes("plutonic")) {
-          lithName = "侵入花岗岩"; pattern = "pattern-61";
-        } else if (lith.includes("limestone") || lith.includes("carbonate")) {
-          lithName = "灰岩"; pattern = "pattern-15";
-        } else if (lith.includes("sandstone")) {
-          lithName = "砂岩"; pattern = "pattern-8";
-        } else if (lith.includes("shale")) {
-          lithName = "页岩"; pattern = "pattern-25";
-        } else if (lith.includes("volcanic") || lith.includes("basalt")) {
-          lithName = "火山岩"; pattern = "pattern-63";
-        }
-
-        return { name: `${ageName} (${lithName})`, color: unit.color || "#999966", pattern };
-      }
-
-      // If we used the API for layer 0, generate logical older layers below it
-      if (geologicUnits && geologicUnits.length > 0) {
-        if (index === 1) return { name: "太古代 (混合岩带)", color: "#FF8099", pattern: "pattern-71" };
-        if (index === 2) return { name: "前寒武纪 (结晶基底)", color: "#999966", pattern: "pattern-73" };
-        if (index === 3) return { name: "深部侵入岩体", color: "#FF6666", pattern: "pattern-61" };
-      }
-
-      // Fallback mock data
-      const defaults = [
-        { name: "第四纪 (土壤、粉砂或冲积物)", color: fallbackAgeColors.quaternary, pattern: "pattern-1" },
-        { name: "白垩纪 (厚层灰岩)", color: fallbackAgeColors.cretaceous, pattern: "pattern-15" },
-        { name: "侏罗纪 (页岩)", color: fallbackAgeColors.jurassic, pattern: "pattern-25" },
-        { name: "三叠纪 (块状砂岩)", color: fallbackAgeColors.triassic, pattern: "pattern-8" }
-      ];
-      return defaults[index] || defaults[0];
-    };
-
-    const l1Info = getLayerInfo(0);
-    const l2Info = getLayerInfo(1);
-    const l3Info = getLayerInfo(2);
-    const l4Info = getLayerInfo(3);
-
-    // Draw layers
-    drawLayer(layer1Data, l1Info.color, l1Info.pattern);
-    drawLayer(layer2Data, l2Info.color, l2Info.pattern);
-    drawLayer(layer3Data, l3Info.color, l3Info.pattern);
-    drawLayer(layer4Data, l4Info.color, l4Info.pattern);
-
-
-    // Helper for labels with backgrounds
-    const addLabel = (x: number, y: number, text: string) => {
-      const g = svg.append("g").attr("transform", `translate(${x}, ${y})`);
-      const estWidth = text.length * 13 * 0.8 + 16;
-
-      g.append("rect")
-        .attr("x", -estWidth / 2)
-        .attr("y", -14)
-        .attr("width", estWidth)
-        .attr("height", 28)
-        .attr("fill", "rgba(255, 255, 255, 0.85)")
-        .attr("rx", 14)
-        .attr("ry", 14)
-        .attr("stroke", "rgba(0,0,0,0.15)")
-        .attr("stroke-width", 1);
-
-      g.append("text")
-        .text(text)
-        .attr("fill", "#111")
-        .attr("font-size", 13)
-        .attr("font-weight", 600)
-        .attr("text-anchor", "middle")
-        .attr("dominant-baseline", "middle")
-        .attr("y", 1);
-    };
-
-    // Add Labels using dynamic names
-    addLabel(500, 90, l1Info.name);
-    addLabel(500, 180, l2Info.name);
-    addLabel(500, 260, l3Info.name);
-    addLabel(500, 320, l4Info.name);
-  };
+  }, [buildTerrainBlock, ensureSelectionLayers, isSelectingBlock, setMapTool, updateSelectionRectangle]);
 
   const terrainWorkspaceOpen = Boolean(terrainBlock) && !isRenderingBlock && !returnToMap;
-  const profileOpen = terrainWorkspaceOpen || hasProfile || isEstimating || isRenderingBlock || Boolean(terrainError);
+  const coverage = imageryProgress && imageryProgress.total > 0 ? imageryProgress : undefined;
 
-  const handleDividerDown = useCallback((event: React.PointerEvent) => {
-    event.preventDefault();
-    draggingDivider.current = true;
-    document.body.style.userSelect = "none";
-    document.body.style.cursor = "row-resize";
-
-    function onMove(e: PointerEvent) {
-      if (!draggingDivider.current || !containerRef.current) return;
-      // 距底部高度 = 下视窗高度；夹在合理范围，避免拖到看不见
-      const rect = containerRef.current.getBoundingClientRect();
-      const next = clamp(rect.bottom - e.clientY, 215, Math.max(215, rect.height - 170));
-      setProfileHeight(next);
-    }
-    function onUp() {
-      draggingDivider.current = false;
-      document.body.style.userSelect = "";
-      document.body.style.cursor = "";
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
-    }
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
-  }, []);
+  const selectMapTool = (tool: "rectangle" | "admin") => {
+    setMapTool(current => current === tool ? null : tool);
+    onSelectArea();
+  };
 
   return (
-    <div className={`${styles.container} ${profileOpen ? styles.withProfile : ""} ${terrainWorkspaceOpen ? styles.fullTerrain : ""}`} ref={containerRef}>
+    <div className={`${styles.container} ${terrainWorkspaceOpen ? styles.fullTerrain : ""}`}>
       <div className={styles.mapWorkspace} hidden={terrainWorkspaceOpen}>
-        <div className={styles.mapToolbar} role="group" aria-label="地图工具">
-            <button
-              type="button"
-              aria-pressed={isDrawing}
-              className={`${styles.controlBtn} ${isDrawing ? styles.active : ""}`}
-              onClick={() => {
-                setAdminOpen(false);
-                setIsSelectingBlock(false);
-                setIsDrawing(!isDrawing);
-                if (!isDrawing) setHasDrawnLine(false);
-              }}
-            >
-              <PenTool size={16} /> 绘制剖面线
-            </button>
-            <button
-              type="button"
-              aria-pressed={isSelectingBlock}
-              className={`${styles.controlBtn} ${isSelectingBlock ? styles.active : ""}`}
-              onClick={() => {
-                setAdminOpen(false);
-                setIsDrawing(false);
-                setIsSelectingBlock(!isSelectingBlock);
-              }}
-            >
-              <Square size={16} /> 框选 3D 地块
-            </button>
-            <button type="button" aria-expanded={adminOpen} aria-controls="admin-area-panel"
-              className={`${styles.controlBtn} ${adminOpen ? styles.active : ""}`}
-              onClick={() => {
-                setIsDrawing(false);
-                setIsSelectingBlock(false);
-                setAdminOpen(!adminOpen);
-              }}>按行政区选</button>
-            <button
-              type="button"
-              aria-pressed={showContours}
-              className={`${styles.controlBtn} ${showContours ? styles.active : ""}`}
-              onClick={() => setShowContours((v) => !v)}
-            >
-              <MapIcon size={16} /> 等高线
-            </button>
-            {(isDrawing || hasDrawnLine) && (
-              <button className={styles.actionBtn} type="button" onClick={generateProfile}>
-                生成地质剖面
-              </button>
-            )}
-            <details className={styles.mapExamples}>
-              <summary className={styles.controlBtn}>示例选区</summary>
-              <div className={styles.mapExampleLinks}>
-                <a href="/demo/taishan-massif">泰山纯 DEM 试色</a>
-                <a href="/demo/pearl-estuary">珠江口河海试色</a>
-                <a href="/demo/kowloon">九龙东路网与建筑</a>
-              </div>
-            </details>
-            {terrainBlock && returnToMap && (
-              <button className={styles.actionBtn} type="button" onClick={() => {
-                setIsDrawing(false);
-                setIsSelectingBlock(false);
-                setReturnToMap(false);
-              }}>查看 3D 地块</button>
-            )}
-      </div>
-      {isDrawing && <p className={styles.drawingHint} role="status">在地图上点击剖面线的起点和终点。</p>}
-      {isSelectingBlock && <p className={styles.drawingHint} role="status">在地图上拖动，框出 3D 地块范围。</p>}
       <div className={styles.mapArea}>
-          {!process.env.NEXT_PUBLIC_MAPBOX_TOKEN && (
-            <div className={styles.mapPlaceholder}>
-              <MapIcon size={48} className={styles.mapIcon} />
-              <h3>Mapbox GL JS 模块</h3>
-              <p>请在 .env.local 中配置 NEXT_PUBLIC_MAPBOX_TOKEN</p>
-            </div>
-          )}
-
         {/* Actual Map Container */}
-        <div ref={mapContainer} style={{ width: "100%", height: "100%" }} />
-        <AdminAreaPanel open={adminOpen} mapRef={map} onClose={() => setAdminOpen(false)}
+        <div ref={mapContainer} className={styles.mapCanvas} />
+        {mapError && <p className={styles.mapError} role="status">{mapError}</p>}
+        <div className={styles.selectionTools} role="group" aria-label="选区方式">
+          <button type="button" disabled={!mapReady || Boolean(mapError)} aria-pressed={isSelectingBlock} onClick={() => selectMapTool("rectangle")}>
+            <Square size={18} aria-hidden="true" /> 框选 3D 地块
+          </button>
+          <button type="button" disabled={!mapReady && !mapError} aria-expanded={adminOpen} aria-controls="admin-area-panel"
+            onClick={() => selectMapTool("admin")}>
+            <MapIcon size={18} aria-hidden="true" /> 按行政区选
+          </button>
+        </div>
+        {isSelectingBlock && <p className={styles.drawingHint} role="status">在地图上拖动，框出 3D 地块范围。</p>}
+        <AdminAreaPanel open={adminOpen} mapRef={map} onClose={() => setMapTool(null)}
           onCreateTerrainBlock={buildAdminTerrainBlock} creatingTerrainBlock={isRenderingBlock} />
-      </div>
-      </div>
-
-      {/* Draggable divider between the map and the profile/3D viewport */}
-      {profileOpen && !terrainWorkspaceOpen && (
-        <div
-          className={styles.dragDivider}
-          role="separator"
-          aria-orientation="horizontal"
-          aria-label="调整地图与剖面高度"
-          tabIndex={0}
-          title="拖动调整上下视窗大小"
-          onPointerDown={handleDividerDown}
-          onDoubleClick={() => setProfileHeight(null)}
-          onKeyDown={(event) => {
-            const container = containerRef.current;
-            if (event.key === "Home") {
-              event.preventDefault();
-              setProfileHeight(null);
-            } else if (container && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
-              event.preventDefault();
-              const height = profileHeight ?? container.clientHeight * 0.62;
-              setProfileHeight(clamp(height + (event.key === "ArrowUp" ? 24 : -24), 215, Math.max(215, container.clientHeight - 170)));
-            }
-          }}
-        />
-      )}
-
-      {/* Bottom Profile Section */}
-      <div
-        className={`${styles.profileArea} ${profileOpen ? styles.open : ""}`}
-        hidden={!profileOpen}
-        style={profileOpen && !terrainWorkspaceOpen && profileHeight != null ? { height: profileHeight } : undefined}
-      >
-        {!terrainBlock && !isRenderingBlock && !terrainError && (
-          <div className={styles.profileHeader}>
-            <h3>AI 生成的地下地质剖面</h3>
-            {hasProfile && (
-              <button className={styles.exportBtn}>
-                <Download size={14} /> 导出 SVG
-              </button>
+        {isRenderingBlock && (
+          <div className={styles.mapStatus}>
+            <div className={styles.mapStatusHeading}>
+              <RefreshCw size={14} className={styles.spin} aria-hidden="true" />
+              <span role="status">{imageryProgress?.stage === "repairing"
+                ? "正在用低一级影像补图…" : imageryProgress?.stage === "done"
+                ? "正在生成 3D 地块…" : "正在加载卫星影像…"}</span>
+            </div>
+            <progress className={styles.imageryProgress} aria-label="卫星影像覆盖进度"
+              value={coverage?.loaded} max={coverage?.total ?? 1} />
+            {coverage && (
+              <span className={styles.mapStatusCount}>
+                已覆盖 {coverage.loaded} / {coverage.total} 张
+                {coverage.filled > 0 && ` · 已补 ${coverage.filled} 张`}
+                {coverage.stage === "done" && coverage.total > coverage.loaded &&
+                  ` · 缺 ${coverage.total - coverage.loaded} 张`}
+              </span>
             )}
           </div>
         )}
+        {terrainError && <div className={styles.mapStatus} role="alert">{terrainError}</div>}
+      </div>
+      </div>
 
-        <div className={styles.profileContent}>
-          {(isEstimating || isRenderingBlock) && (
-            <div className={styles.loader}>
-              <RefreshCw size={24} className={styles.spin} aria-hidden="true" />
-              {isRenderingBlock ? (
-                <>
-                  <span role="status">{imageryProgress?.stage === "repairing"
-                    ? "正在用低一级影像补图…" : imageryProgress?.stage === "done"
-                    ? "卫星影像加载结束，正在生成地块…" : "正在加载卫星影像…"}</span>
-                  {imageryProgress && imageryProgress.total > 0 && (
-                    <>
-                      <progress className={styles.imageryProgress} aria-label="卫星影像覆盖进度"
-                        value={imageryProgress.loaded} max={imageryProgress.total} />
-                      <span>已覆盖 {imageryProgress.loaded} / {imageryProgress.total} 张
-                        {imageryProgress.filled > 0 && ` · 已补 ${imageryProgress.filled} 张`}
-                        {imageryProgress.stage === "done" && imageryProgress.total > imageryProgress.loaded &&
-                          ` · ${imageryProgress.total - imageryProgress.loaded} 张仍缺图`}</span>
-                    </>
-                  )}
-                </>
-              ) : (
-                <>
-                  <span>正在获取 Macrostrat 地层柱状数据...</span>
-                  <span>正在运行 AI 地下结构推演...</span>
-                </>
-              )}
-            </div>
-          )}
-
-          {terrainError && <div className={styles.loader} role="alert">{terrainError}</div>}
-          {terrainBlock && !isRenderingBlock && (
-            <TerrainBlock3D data={terrainBlock} onReturnToMap={() => setReturnToMap(true)} />
-          )}
-
-          <svg
-            ref={d3Container}
-            className={styles.d3Svg}
-            style={{ display: hasProfile && !isEstimating && !terrainBlock ? "block" : "none" }}
-          />
-        </div>
+      <div className={styles.terrainPage} hidden={!terrainWorkspaceOpen}>
+        {terrainBlock && !isRenderingBlock && (
+          <TerrainBlock3D data={terrainBlock} onReturnToMap={() => setReturnToMap(true)} />
+        )}
       </div>
     </div>
   );

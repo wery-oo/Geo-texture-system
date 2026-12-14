@@ -115,9 +115,10 @@ export async function renderAdminTerrain(area: AdminArea, frame: Frame, appearan
   const { rows, cols } = demSampling(bounds);
   const needsDem = style !== "satellite";
   const needsSatellite = style !== "relief";
+  const mapboxToken = process.env.NODE_ENV === "development" ? undefined : process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
   const tileSize = { width: Math.max(1, Math.round(width / 2)), height: Math.max(1, Math.round(height / 2)) };
   const [dem, hydro, imagery] = await Promise.all([
-    needsDem ? getSelectionDem(bounds, rows, cols, process.env.NEXT_PUBLIC_MAPBOX_TOKEN,
+    needsDem ? getSelectionDem(bounds, rows, cols, mapboxToken,
       { signal, allowFlat: true, retryCoarserOnError: true }) : undefined,
     needsDem ? loadSelectionVectors(bounds, AbortSignal.any([signal, AbortSignal.timeout(8500)])).catch(() => undefined) : undefined,
     needsSatellite ? buildEsriImagery(bounds, tileSize, { minZoom: 0, maxZoom: 16, signal, report }).catch(() => undefined) : undefined,

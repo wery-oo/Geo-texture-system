@@ -3,6 +3,7 @@ import { demElevationRange, demExtentMeters, minimumDemReliefMeters } from "./de
 
 type Grid = Pick<TerrainBlockData, "elevations" | "validDemSamples" | "minElevation" | "maxElevation">;
 export const surfaceGrids = new WeakMap<TerrainBlockData, Grid>();
+export const mapzenTerrariumUrl = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium";
 
 // The relief texture samples native Terrain-RGB pixels independently of the interactive mesh.
 export async function loadSurfaceDem(bounds: TerrainBlockData["bounds"], source: "mapbox" | "terrarium" | "taishan" | "zhuhai" | "kowloon", signal: AbortSignal, token?: string, coarserLevels = 0): Promise<Grid> {
@@ -34,7 +35,7 @@ export async function loadSurfaceDem(bounds: TerrainBlockData["bounds"], source:
       const col = columnIndex(tx), row = rowIndex(ty);
       const url = source === "mapbox"
         ? new URL(`https://api.mapbox.com/v4/mapbox.terrain-rgb/${zoom}/${col}/${row}.pngraw`)
-        : new URL(`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${zoom}/${col}/${row}.png`);
+        : new URL(`${mapzenTerrariumUrl}/${zoom}/${col}/${row}.png`);
       if (source === "mapbox" && token) url.searchParams.set("access_token",token);
       const cached = hasLocalSample ? await fetch(sampleUrl(col, row), { signal }) : undefined;
       const usable = cached?.ok && cached.headers.get("content-type")?.startsWith("image/");

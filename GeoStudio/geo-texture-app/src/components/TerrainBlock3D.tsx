@@ -1,8 +1,11 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
-import { GripHorizontal, RotateCcw } from "lucide-react";
+import {
+  Download, GripHorizontal, Layers, Map as MapIcon, Mountain,
+  PanelLeftClose, PanelRightClose, RotateCcw, SlidersHorizontal, Sun,
+} from "lucide-react";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { Geometry } from "geojson";
 import { contours } from "d3";
@@ -17,12 +20,15 @@ import { adjustedDemSample, blenderDemMaxSide, demBrushTrend, demElevationRange,
   type DemBrushPoint } from "../lib/dem-processing";
 import { sampleMesh, surfaceGrids } from "../lib/surface-dem";
 import { buildEsriImagery, drawSatelliteOnDemGrid, normalizedMercatorYForTexture, type ImageryTileProgress } from "../lib/esri-imagery";
-import { hydroPalettes, waterColors, meanSeaSurface, type WaterStyle } from "../lib/atlas-water";
+import { meanSeaSurface } from "../lib/atlas-water";
 import { loadBuildingCoverage, type Settlement } from "../lib/hydro-data";
 import { buildingsAtDensity, type BuildingDensity, type UrbanData } from "../lib/urban-data";
 import { buildUrbanMeshes, initialUrban, packBuildingMesh, type UrbanStyle } from "../lib/urban-render";
-import { composeAtlas, initialAtlas, applySatelliteColor, cartographicSatellite, originalSatellite, woodlandSettings, isAtlas, atlasCanvas, type AtlasSettings, type AtlasMode } from "../lib/atlas-surface";
+import { composeAtlas, initialAtlas, applySatelliteColor, isAtlas, atlasCanvas, type AtlasSettings, type AtlasMode } from "../lib/atlas-surface";
+import { HillshadeAdjustments, SatelliteAdjustments } from "./BasemapAdjustments";
+import InspectorSection, { AdvancedSettings, InspectorSwitch, SteppedAdjustment } from "./InspectorSection";
 import MountainRampPicker from "./MountainRampPicker";
+import WaterPalettePicker from "./WaterPalettePicker";
 import { usePanelPosition } from "./usePanelPosition";
 import DemProcessingPanel, { type DemBrushSettings } from "./DemProcessingPanel";
 import styles from "./MapSelector.module.css";
@@ -76,7 +82,6 @@ export interface TerrainBlockData {
   surfaceAttribution?: string;
   surfaceTextures?: SurfaceTextureOption[];
   esriTileProgress?: ImageryTileProgress;
-  gridBaseTexture?: SurfaceTextureOption;
   waterFeatures?: TerrainWaterFeature[];
   waterSource?: string;
   urban?: UrbanData;
@@ -116,8 +121,10 @@ interface SurfaceTextureSettings {
   gridLineColor: string;
   gridFillColor: string;
   gridPatchColor: string;
+  gridOpacity: number;
   contourLineColor: string;
   contourLabelScale: number;
+  contourOpacity: number;
   contourBasemap: "hypso" | "map";
   waterColor: string;
   waterOpacity: number;
@@ -137,34 +144,41 @@ const terrainEffects = [
   { mode: "ramp", label: "DEM 色带", requiresImage: false },
   { mode: "grid", label: "网格", requiresImage: true },
   { mode: "contour", label: "等高线", requiresImage: false },
-  { mode: "hybrid", label: "网格混合", requiresImage: true },
 ] as const;
 type SurfaceRenderMode = AtlasMode | (typeof terrainEffects)[number]["mode"];
 
-const demPresets: readonly {
-  id: string;
+const defaultDemOverlay = 0.5;
+const overlayLevels = Array.from({ length: 11 }, (_, level) => level * 10);
+
+function OverlaySlider({
+  label, opacity, disabled, onChange,
+}: {
   label: string;
-  settings: Partial<AtlasSettings> & Pick<AtlasSettings, "overlay">;
-}[] = [
-  {
-    id: "woodland", label: "林地晕渲",
-    settings: woodlandSettings,
-  },
-  {
-    id: "bare-rock", label: "裸岩晕渲",
-    settings: { ramp: "pamir", blend: "soft-light", overlay: .55, shade: .63, azimuth: 300, altitude: 34, soloShade: false },
-  },
-  {
-    id: "dem", label: "纯 DEM 精绘",
-    settings: { overlay: 0, shade: .59, landform: .62, contours: true, azimuth: 315, altitude: 40, soloShade: false },
-  },
-];
+  opacity: number;
+  disabled?: boolean;
+  onChange: (opacity: number) => void;
+}) {
+  const ticksId = useId();
+  const percent = Math.round(opacity * 100);
+  return (
+    <label className={styles.overlaySlider}>
+      <span><span>{label}</span><span>{percent}%</span></span>
+      <input type="range" aria-label={label} aria-valuetext={`${percent}%`}
+        min="0" max="100" step="10" value={percent} list={ticksId} disabled={disabled}
+        onChange={event => onChange(Number(event.target.value) / 100)} />
+      <datalist id={ticksId}>
+        {overlayLevels.map(value => <option key={value} value={value} />)}
+      </datalist>
+    </label>
+  );
+}
 
 const maxPlanSize = 16;
 const staticSite = process.env.NEXT_PUBLIC_GEOSTUDIO_STATIC === "1";
 
 
 const defaultTerrainVerticalExaggeration = 2.2;
+const demExaggerationLevels = [0.8, 1, 1.3, 1.6, 1.9, defaultTerrainVerticalExaggeration, 2.6, 3, 3.5, 4];
 const maxTerrainReliefHeight = 14;
 const minVisibleTerrainReliefHeight = maxPlanSize * 0.04;
 const bottomPlateThickness = 0.18;
@@ -200,6 +214,8 @@ function buildOutdoorsBasemapUrl(bounds: TerrainBlockData["bounds"], token: stri
 const defaultWaterColor = "#60b96b";
 const defaultWaterOpacity = 0.72;
 const defaultFacetSize = 18;
+const waterStrengthLevels = [.2, .29, .38, .47, .56, .64, .72, .81, .9, 1];
+const facetSizeLevels = [8, 12, 15, 18, 22, 26, 30, 34, 38, 42];
 const lightingPresets = [
   { label: "地形侧光", azimuth: 315, altitude: 32, energy: 2, ambient: 0.32, softness: 3 },
   { label: "制图柔光", azimuth: 315, altitude: 45, energy: 1.8, ambient: 0.45, softness: 6 },
@@ -302,8 +318,8 @@ function fitPreviewAspect(camera: THREE.PerspectiveCamera, width: number, height
   camera.updateProjectionMatrix();
 }
 
-function loadRockMap(loader: THREE.TextureLoader, rock: RockMaterialId, map: (typeof rockMapTypes)[number], onLoad: () => void, onError: () => void) {
-  const texture = loader.load(rockMapUrl(rock, map), onLoad, undefined, onError);
+function loadRockMap(loader: THREE.TextureLoader, rock: RockMaterialId, map: (typeof rockMapTypes)[number], onLoad: () => void) {
+  const texture = loader.load(rockMapUrl(rock, map), onLoad);
   texture.wrapS = THREE.RepeatWrapping;
   texture.wrapT = THREE.RepeatWrapping;
   if (map === "BaseColor") texture.colorSpace = THREE.SRGBColorSpace;
@@ -314,8 +330,6 @@ type RockPreview = {
   material: THREE.MeshStandardMaterial;
   color: string;
   maps: [THREE.Texture, THREE.Texture, THREE.Texture];
-  // 同一岩性共用。任一贴图读取失败时为 false，剖面回到图层纯色。
-  available: { current: boolean };
 };
 
 function createRockPreviewMaterial(color: string) {
@@ -341,8 +355,7 @@ function createRockPreviewMaterial(color: string) {
   return material;
 }
 
-function applyRockPreview({ material, color, maps, available }: RockPreview, requested: boolean) {
-  const enabled = requested && available.current;
+function applyRockPreview({ material, color, maps }: RockPreview, enabled: boolean) {
   material.color.set(enabled ? "#ffffff" : color);
   [material.map, material.normalMap, material.roughnessMap] = enabled ? maps : [null, null, null];
   material.roughness = enabled ? 1 : .9;
@@ -783,9 +796,9 @@ function drawTerrainFacets(
   const rows = Math.ceil(height / step) + 2;
   const originX = -step;
   const originY = -step;
-  const fillOpacity = settings.renderMode === "grid" ? 0.34 : 0.08;
-  const patchOpacityBase = settings.renderMode === "grid" ? 0.24 : 0.1;
-  const strokeOpacityBase = settings.renderMode === "grid" ? 0.62 : 0.36;
+  const fillOpacity = 0.34;
+  const patchOpacityBase = 0.24;
+  const strokeOpacityBase = 0.62;
 
   const pointAt = (row: number, col: number) => {
     const baseX = originX + col * step;
@@ -1099,7 +1112,6 @@ function labelContourRing(
     context.save();
     context.translate(x, y);
     context.rotate(ang);
-    context.globalAlpha = 1;
     context.font = `600 ${fontPx}px 'Inter', 'PingFang SC', sans-serif`;
     context.textAlign = "center";
     context.textBaseline = "middle";
@@ -1122,6 +1134,8 @@ function drawContourLines(
   height: number,
   settings: SurfaceTextureSettings,
 ) {
+  const opacity = settings.contourOpacity;
+  if (opacity === 0) return;
   const elev = data.elevations;
   if (!elev || elev.length < 2 || !elev[0] || elev[0].length < 2) return;
   const rows = elev.length;
@@ -1163,7 +1177,7 @@ function drawContourLines(
     // 每 5 条画一根加粗"计曲线"，其余为普通"首曲线"
     const isIndex = Math.round(line.value / step) % 5 === 0;
     context.lineWidth = isIndex ? 1.8 : 0.85;
-    context.globalAlpha = isIndex ? 0.96 : 0.62;
+    context.globalAlpha = (isIndex ? 0.96 : 0.62) * opacity;
     context.beginPath();
     for (const polygon of line.coordinates) {
       for (const ring of polygon) {
@@ -1178,6 +1192,7 @@ function drawContourLines(
   const spacing = Math.max(width, height) * 0.55;
   const minDist = fontPx * 5;
   const placed: number[][] = [];
+  context.globalAlpha = opacity;
   for (const line of lines) {
     if (Math.round(line.value / step) % 5 !== 0) continue;
     for (const polygon of line.coordinates) {
@@ -1277,8 +1292,14 @@ function renderSurfaceTexture(
   try {
     drawSatelliteOnDemGrid(context, image, data.bounds, width, height);
     const sourcePixels = context.getImageData(0, 0, width, height).data;
-    if (settings.renderMode === "hybrid" || (settings.renderMode === "grid" && !data.gridBaseTexture)) {
+    const isGrid = settings.renderMode === "grid";
+    let composite = canvas;
+    if (isGrid) {
       applySatelliteColor(canvas, settings.atlas);
+      if (settings.gridOpacity < 1) {
+        composite = atlasCanvas(width, height);
+        composite.getContext("2d")!.drawImage(canvas, 0, 0);
+      }
     }
     const imageData = context.getImageData(0, 0, width, height);
     const pixels = imageData.data;
@@ -1300,7 +1321,7 @@ function renderSurfaceTexture(
       pixels[index + 2] = clamp((blue - 128) * settings.contrast + 128, 0, 255);
     }
 
-    if (settings.renderMode === "grid" || settings.renderMode === "hybrid") {
+    if (isGrid) {
       for (let y = 0; y < height; y++) {
         for (let x = 0; x < width; x++) {
           const index = (y * width + x) * 4;
@@ -1320,13 +1341,8 @@ function renderSurfaceTexture(
             0.72,
           );
 
-          if (settings.renderMode === "grid") {
-            blendPixel(pixels, index, fillColor, 0.68);
-            blendPixel(pixels, index, patchColor, patchAmount * 0.32);
-          } else if (settings.renderMode === "hybrid") {
-            blendPixel(pixels, index, patchColor, patchAmount * 0.16);
-          }
-          // contour 模式不做底色混合，保持卫星影像清晰，只叠等高线
+          blendPixel(pixels, index, fillColor, 0.68);
+          blendPixel(pixels, index, patchColor, patchAmount * 0.32);
         }
       }
     }
@@ -1336,7 +1352,6 @@ function renderSurfaceTexture(
       drawContourSurface(context, data, width, height, settings, contourBaseImage, sourcePixels);
     } else {
       drawTerrainFacets(context, data, width, height, settings);
-      // 网格模式底图被网格填充色盖住、没有卫星蓝打底，水体用更高强度填充；混合模式仍叠在卫星上，保持轻。
       drawDetectedWaterOverlay(
         context,
         sourcePixels,
@@ -1344,11 +1359,16 @@ function renderSurfaceTexture(
         height,
         settings.waterColor,
         settings.waterOpacity,
-        settings.renderMode === "grid" ? 0.95 : 0.45,
+        0.95,
       );
       drawWaterFeatures(context, data, width, height, settings.waterColor, settings.waterOpacity);
     }
-    const enhancedTexture = new THREE.CanvasTexture(canvas);
+    if (composite !== canvas) {
+      const blend = composite.getContext("2d")!;
+      blend.globalAlpha = settings.gridOpacity;
+      blend.drawImage(canvas, 0, 0);
+    }
+    const enhancedTexture = new THREE.CanvasTexture(composite);
     configureSurfaceTexture(enhancedTexture, maxAnisotropy);
     return enhancedTexture;
   } catch {
@@ -1512,7 +1532,10 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
   const ambientLightRef = useRef<THREE.HemisphereLight | null>(null);
   const lightingRef = useRef<TerrainLighting>(lightingPresets[0]);
   const [lighting, setLighting] = useState<TerrainLighting>(lightingPresets[0]);
-  const [atlas, setAtlas] = useState<AtlasSettings>(() => originalData.surfaceTextureUrl || originalData.surfaceTextures?.length ? initialAtlas : { ...initialAtlas, overlay: 0 });
+  const [atlas, setAtlas] = useState<AtlasSettings>(() => ({
+    ...initialAtlas,
+    overlay: originalData.surfaceTextureUrl || originalData.surfaceTextures?.length ? defaultDemOverlay : 0,
+  }));
   const [urban, setUrban] = useState<UrbanStyle>(initialUrban);
   const [automaticBuildings, setAutomaticBuildings] = useState<{
     source: TerrainBlockData;
@@ -1545,27 +1568,26 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
     });
     return () => controller.abort();
   }, [originalData, needsAutomaticBuildings]);
-  const rasterStatus = surfaceGrids.has(data) ? data.demAttribution?.split(" · ")[0] :
-    data.demAttribution?.includes("预览瓦片") ? "原始瓦片不可用，已回退至地图当前网格" : "";
   const displayGrid = surfaceGrids.get(data) ?? data;
   const originalGrid = surfaceGrids.get(originalData) ?? originalData;
   const originalRelief = originalGrid.maxElevation - originalGrid.minElevation;
   const hasBrushData = originalRelief >= minimumDemReliefMeters &&
     (!displayGrid.validDemSamples || displayGrid.validDemSamples.some(row => row.some(Boolean)));
-  const [brush, setBrush] = useState<DemBrushSettings>({ mode: null, strength: 35, size: 12 });
+  const [brush, setBrush] = useState<DemBrushSettings>({ mode: null, strength: 0.35, size: 12 });
   const [brushMessage, setBrushMessage] = useState("");
   const spacing = demExtentMeters(data.bounds);
   const demLongEdge = Math.max(displayGrid.elevations.length,displayGrid.elevations[0].length);
-  const gridLabel = `${displayGrid.elevations[0].length} × ${displayGrid.elevations.length} · 约 ${Math.round(spacing.width/(displayGrid.elevations[0].length-1))} × ${Math.round(spacing.depth/(displayGrid.elevations.length-1))} 米/格`;
   const contourMapImageRef = useRef<HTMLImageElement | null>(null);
   const contourMapKeyRef = useRef<string | null>(null);
   const [verticalExaggeration, setVerticalExaggeration] = useState(defaultTerrainVerticalExaggeration);
   const [surfaceRenderMode, setSurfaceRenderMode] = useState<SurfaceRenderMode>("ramp");
+  const [gridOpacity, setGridOpacity] = useState(1);
   const [gridLineColor, setGridLineColor] = useState(defaultGridLineColor);
   const [gridFillColor, setGridFillColor] = useState(defaultGridFillColor);
   const [gridPatchColor, setGridPatchColor] = useState(defaultGridPatchColor);
   const [contourLineColor, setContourLineColor] = useState(defaultContourLineColor);
   const [contourLabelScale, setContourLabelScale] = useState(defaultContourLabelScale);
+  const [contourOpacity, setContourOpacity] = useState(1);
   const [contourBasemap, setContourBasemap] = useState<"hypso" | "map">(defaultContourBasemap);
   const [contourMapVersion, setContourMapVersion] = useState(0);
   const [waterColor, setWaterColor] = useState(defaultWaterColor);
@@ -1577,18 +1599,19 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
   const [blenderBusy, setBlenderBusy] = useState(false);
   const [blenderError, setBlenderError] = useState("");
   const [demGrayMode, setDemGrayMode] = useState(false);
-  const [inspector, setInspector] = useState<"surface" | "render" | "export">("surface");
-  const activeBrush = inspector === "render" && hasBrushData ? brush.mode : null;
+  const activeBrush = hasBrushData ? brush.mode : null;
   const [compactSettings, setCompactSettings] = useState(false);
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
+  const inspectorGroup = useId();
   const workspace = useRef<HTMLDivElement>(null);
   const settingsPanel = useRef<HTMLElement>(null);
   const legendPanel = useRef<HTMLElement>(null);
   const settingsPosition = usePanelPosition(workspace, settingsPanel, { minWidth: 680, snapToSides: true });
   const legendPosition = usePanelPosition(workspace, legendPanel);
   const [frontPanel, setFrontPanel] = useState<"settings" | "legend">("settings");
-  const [surfacePanel, setSurfacePanel] = useState<"base" | "water" | "urban" | "roads">("base");
-  const inBasemap = surfacePanel === "base";
-  const showBasemapAdjustments = inBasemap && surfaceRenderMode !== "raw";
+  const settingsSide = settingsPosition.dockSide ?? "right";
+  const CollapseIcon = (settingsSide === "left") !== inspectorCollapsed ? PanelLeftClose : PanelRightClose;
+  const showAtlasControls = surfaceRenderMode === "ramp";
   const [layerPage, setLayerPage] = useState(0);
   const layersPerPage = 4;
   const layerPageCount = Math.ceil(data.layers.length / layersPerPage);
@@ -1639,7 +1662,6 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
     return () => controller.abort();
   }, [canUseBedrockDepth, originalData]);
   const [rockTexturesEnabled, setRockTexturesEnabled] = useState(true);
-  const [unavailableRocks, setUnavailableRocks] = useState<ReadonlySet<RockMaterialId>>(() => new Set());
   const rockTexturesEnabledRef = useRef(true);
   const rockPreviewsRef = useRef<RockPreview[]>([]);
   const [blenderResult, setBlenderResult] = useState<{
@@ -1662,10 +1684,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
   ), [data.surfaceAttribution, data.surfaceTextureLabel, data.surfaceTextureUrl, data.surfaceTextures]);
   const [activeSurfaceTextureId, setActiveSurfaceTextureId] = useState(surfaceTextureOptions[0]?.id ?? "");
   const activeSurfaceTexture = surfaceTextureOptions.find((option) => option.id === activeSurfaceTextureId) ?? surfaceTextureOptions[0];
-  const renderSurfaceTextureOption = surfaceRenderMode === "grid" && data.gridBaseTexture
-    ? data.gridBaseTexture
-    : activeSurfaceTexture;
-  const surfaceUrl = renderSurfaceTextureOption?.url;
+  const surfaceUrl = activeSurfaceTexture?.url;
   const [surfaceImage, setSurfaceImage] = useState<{ url: string; image: HTMLImageElement | null }>();
   const currentImage = surfaceImage?.url === surfaceUrl ? surfaceImage : undefined;
   const sourceTexture = useMemo(() => {
@@ -1677,19 +1696,12 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
   useEffect(() => () => sourceTexture?.dispose(), [sourceTexture]);
   const imageReady = sourceTexture !== null;
   const canAdjustSatellite = surfaceTextureOptions.length > 0;
-  const availableDemPresets = useMemo(() => demPresets.map(preset => ({
-    ...preset,
-    settings: canAdjustSatellite ? preset.settings : { ...preset.settings, overlay: 0 },
-  })), [canAdjustSatellite]);
-  const activeDemPreset = availableDemPresets.find(({ settings }) =>
-    surfaceRenderMode === "ramp" &&
-    Object.entries(settings).every(([key, value]) => atlas[key as keyof AtlasSettings] === value));
   const usesImagery = !demGrayMode && (surfaceRenderMode !== "ramp" || atlas.overlay > 0);
   const { esriTileProgress } = data;
   let surfaceStatus = "";
   let surfaceWarning = false;
-  if (usesImagery && renderSurfaceTextureOption) {
-    const { id, label } = renderSurfaceTextureOption;
+  if (usesImagery && activeSurfaceTexture) {
+    const { id, label } = activeSurfaceTexture;
     if (!currentImage) {
       surfaceStatus = `正在加载 ${label} 影像…`;
     } else if (!imageReady) {
@@ -1709,9 +1721,9 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
     } else if (id === "mapbox" && esriTileProgress?.loaded === 0) {
       surfaceStatus = "Esri 影像未能读取，已使用 Mapbox 影像。";
     }
-  } else if (usesImagery && esriTileProgress) {
-    surfaceStatus = "卫星影像未能读取，暂用高程底图。";
-    surfaceWarning = true;
+  } else if (usesImagery && (esriTileProgress || surfaceRenderMode === "raw")) {
+    surfaceStatus = esriTileProgress ? "卫星影像未能读取，暂用高程底图。" : "此选区暂无卫星影像，当前显示 DEM 底图。";
+    surfaceWarning = Boolean(esriTileProgress);
   }
 
   // 影像跟随来源。侧壁资料补齐或几何重建时，新场景继续使用同一张源贴图。
@@ -1730,12 +1742,13 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
     };
   }, [surfaceUrl]);
 
+  const renderMode = surfaceRenderMode === "grid" && gridOpacity === 0 ? "raw" : surfaceRenderMode;
   const surfaceSettings = useMemo<SurfaceTextureSettings>(() => ({
-    atlas, contrast: defaultSatelliteTextureContrast, saturation: defaultSatelliteTextureSaturation, renderMode: surfaceRenderMode,
-    gridLineColor, gridFillColor, gridPatchColor, contourLineColor, contourLabelScale, contourBasemap,
+    atlas, contrast: defaultSatelliteTextureContrast, saturation: defaultSatelliteTextureSaturation, renderMode,
+    gridLineColor, gridFillColor, gridPatchColor, gridOpacity, contourLineColor, contourLabelScale, contourOpacity, contourBasemap,
     waterColor, waterOpacity, facetSize, verticalExaggeration,
-  }), [atlas, surfaceRenderMode, gridLineColor, gridFillColor, gridPatchColor,
-    contourLineColor, contourLabelScale, contourBasemap, waterColor, waterOpacity, facetSize, verticalExaggeration]);
+  }), [atlas, renderMode, gridLineColor, gridFillColor, gridPatchColor, gridOpacity,
+    contourLineColor, contourLabelScale, contourOpacity, contourBasemap, waterColor, waterOpacity, facetSize, verticalExaggeration]);
 
   const selectSurfaceMode = (mode: SurfaceRenderMode) => {
     setDemGrayMode(false);
@@ -1787,15 +1800,15 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
       let exportSource: THREE.Texture | null = null;
       let exportTexture: THREE.Texture | null = null;
       try {
-        if (image && surfaceHasImagery && renderSurfaceTextureOption?.provider) {
+        if (image && surfaceHasImagery && activeSurfaceTexture?.provider) {
           const url = await buildExportSurfaceTextureUrl(
-            renderSurfaceTextureOption, data.bounds, publicationExportWidth, 0,
+            activeSurfaceTexture, data.bounds, publicationExportWidth, 0,
             exportTextureMinSize, exportTextureMaxSize, esriTileProgress,
           ).catch(() => null);
           if (url && url !== surfaceUrl) exportSource = await loadThreeTexture(url).catch(() => null);
         }
-        if (image && atlasSurface) {
-          const mode = isAtlas(surfaceRenderMode) && sourceTexture ? surfaceRenderMode : "ramp";
+        if (image && atlasSurface && (isAtlas(renderMode) || !sourceTexture)) {
+          const mode = isAtlas(renderMode) && sourceTexture ? renderMode : "ramp";
           image = atlasPlates(data, surfaceSettings.atlas, mode, exportSource ?? sourceTexture, exportTextureMaxSize).composite;
         } else if (image && exportSource) {
           exportTexture = renderSurfaceTexture(exportSource, maxAnisotropyRef.current, surfaceSettings, data, contourMapImageRef.current);
@@ -1831,7 +1844,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
           buildingMesh: buildingMesh && packBuildingMesh(buildingMesh),
           view: toBlender(direction), previewCamera, surface, lighting,
           terrainEdited: Boolean(history?.length), demGrayMode, atlasSurface,
-          attribution: [surfaceGrids.has(data) ? data.demAttribution?.replace(/ · \d+x\d+, ~.* m grid$/, "") : data.demAttribution, surface && surfaceHasImagery ? renderSurfaceTextureOption?.attribution : undefined, surface && (surfaceRenderMode === "ramp" || (!surfaceHasImagery && surfaceRenderMode !== "contour")) ? `DEM ramp: ${atlas.ramp}` : undefined, surfaceSize, isAtlas(surfaceRenderMode) && surfaceRenderMode!=="raw" && (atlas.water.sea || atlas.water.inland) && !atlas.soloShade && data.waterFeatures?.length ? data.waterSource : undefined]
+          attribution: [surfaceGrids.has(data) ? data.demAttribution?.replace(/ · \d+x\d+, ~.* m grid$/, "") : data.demAttribution, surface && surfaceHasImagery ? activeSurfaceTexture?.attribution : undefined, surface && (surfaceRenderMode === "ramp" || (!surfaceHasImagery && surfaceRenderMode !== "contour")) ? `DEM ramp: ${atlas.ramp}` : undefined, surfaceSize, isAtlas(surfaceRenderMode) && surfaceRenderMode!=="raw" && (atlas.water.sea || atlas.water.inland) && !atlas.soloShade && data.waterFeatures?.length ? data.waterSource : undefined]
             .filter(Boolean).join(" | "),
         }),
       });
@@ -1914,9 +1927,9 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
     setBlenderError("");
 
     try {
-      if (surfaceMaterial && renderSurfaceTextureOption && usesImagery && imageReady) {
+      if (surfaceMaterial && activeSurfaceTexture && usesImagery && imageReady) {
         exportSourceTexture = await buildExportSurfaceTextureUrl(
-          renderSurfaceTextureOption,
+          activeSurfaceTexture,
           data.bounds,
           exportWidth,
           exportHeight,
@@ -1948,7 +1961,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
       controls?.update();
       renderer.render(scene, camera);
 
-      const outputCanvas = composeExportCanvas(renderer.domElement, data, usesImagery && imageReady ? renderSurfaceTextureOption : undefined);
+      const outputCanvas = composeExportCanvas(renderer.domElement, data, usesImagery && imageReady ? activeSurfaceTexture : undefined);
       const blob = await encodeExportImage(outputCanvas, imageFormat);
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -2030,7 +2043,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
     const surface = new THREE.Mesh(terrain.geometry.clone(), terrain.material);
     surface.geometry.computeBoundingBox();
     const stroke: DemBrushStroke = {
-      pointer: event.pointerId, terrain, surface, extent: brushExtent, mode: activeBrush, strength: brush.strength / 100,
+      pointer: event.pointerId, terrain, surface, extent: brushExtent, mode: activeBrush, strength: brush.strength,
       weights: new Float32Array(rows * cols), segments: [], trend, previewTrend,
     };
     brushStrokeRef.current = stroke;
@@ -2171,43 +2184,19 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
     scene.add(terrain);
     terrainMeshRef.current = terrain;
 
-    const rockMaps = new Map<RockMaterialId, Pick<RockPreview, "maps" | "available">>();
+    const rockMaps = new Map<RockMaterialId, RockPreview["maps"]>();
     const rockPreviews: RockPreview[] = [];
-    let rockPreviewsActive = true;
 
 
     data.layers.forEach((layer, index) => {
       const material = createRockPreviewMaterial(layer.color);
       const { id: rock, match } = rockMaterialForLayer(layer);
-      let shared = rockMaps.get(rock);
-      if (!shared) {
-        const available = { current: true };
-        let remaining: number = rockMapTypes.length;
-        const onLoad = () => {
-          if (!rockPreviewsActive || !available.current) return;
-          needsDraw.current = true;
-          if (--remaining !== 0) return;
-          setUnavailableRocks(previous => {
-            if (!previous.has(rock)) return previous;
-            const next = new Set(previous);
-            next.delete(rock);
-            return next;
-          });
-        };
-        const onError = () => {
-          if (!rockPreviewsActive || !available.current) return;
-          available.current = false;
-          rockPreviews.forEach(preview => {
-            if (preview.available === available) applyRockPreview(preview, rockTexturesEnabledRef.current);
-          });
-          setUnavailableRocks(previous => previous.has(rock) ? previous : new Set([...previous, rock]));
-          needsDraw.current = true;
-        };
-        const maps = rockMapTypes.map(map => loadRockMap(textureLoader, rock, map, onLoad, onError)) as RockPreview["maps"];
-        shared = { maps, available };
-        rockMaps.set(rock, shared);
+      let maps = rockMaps.get(rock);
+      if (!maps) {
+        maps = rockMapTypes.map(map => loadRockMap(textureLoader, rock, map, () => { needsDraw.current = true; })) as RockPreview["maps"];
+        rockMaps.set(rock, maps);
       }
-      const preview = { material, color: layer.color, ...shared };
+      const preview = { material, color: layer.color, maps };
       rockPreviews.push(preview);
       applyRockPreview(preview, rockTexturesEnabledRef.current);
       const side = new THREE.Mesh(buildLayerSideGeometry(sectionSides, index, dimensions,
@@ -2310,8 +2299,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
       enhancedSurfaceTextureRef.current?.dispose();
       surfaceMaterialRef.current = null;
       enhancedSurfaceTextureRef.current = null;
-      rockPreviewsActive = false;
-      rockMaps.forEach(({ maps }) => maps.forEach(texture => texture.dispose()));
+      rockMaps.forEach(maps => maps.forEach(texture => texture.dispose()));
       rockPreviewsRef.current = [];
 
       renderer.dispose();
@@ -2404,7 +2392,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
 
     const previous = enhancedSurfaceTextureRef.current;
     enhancedSurfaceTextureRef.current = texture === sourceTexture ? null : texture;
-    const baked = !!texture && (isAtlas(surfaceSettings.renderMode) || (!sourceTexture && surfaceSettings.renderMode !== "contour"));
+    const baked = !!texture && (isAtlas(renderMode) || renderMode === "grid" || !sourceTexture && renderMode !== "contour");
     material.map = texture;
     material.vertexColors = false;
     material.emissiveMap = baked ? texture : null;
@@ -2414,7 +2402,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
     material.needsUpdate = true;
     needsDraw.current = true;
     if (previous && previous !== texture) previous.dispose();
-  }, [contactMode, contourMapVersion, data, demGrayMode, model, modelReference, originalData,
+  }, [contactMode, contourMapVersion, data, demGrayMode, model, modelReference, originalData, renderMode,
     sectionBedrock, sectionGround, sourceTexture, surfaceSettings, verticalExaggeration]);
 
 
@@ -2422,7 +2410,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
   return (
     <div className={styles.terrainViewer}>
       <div ref={workspace} className={styles.terrainWorkspace} data-settings-open={compactSettings}
-        data-settings-side={settingsPosition.dockSide ?? "right"}>
+        data-settings-side={settingsSide} data-settings-collapsed={inspectorCollapsed}>
         <div className={styles.terrainPreview}>
           <div className={styles.previewToolbar}>
             {onReturnToMap ? (
@@ -2474,7 +2462,7 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
               <li className={styles.rockLegendRow} key={`${index}-${layer.name}`}>
                 <i aria-hidden="true" style={{
                   backgroundColor: layer.color,
-                  backgroundImage: rockTexturesEnabled && !unavailableRocks.has(rock) ? `url(${rockMapUrl(rock, "BaseColor")})` : undefined,
+                  backgroundImage: rockTexturesEnabled ? `url(${rockMapUrl(rock, "BaseColor")})` : undefined,
                 }} />
                 <div>
                   <strong>{index + 1}. {layer.name}</strong>
@@ -2565,14 +2553,14 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
             {activeBrush && <svg className={styles.demBrushOutline} aria-hidden="true" focusable="false">
               <path ref={brushOutlineRef} />
             </svg>}
+            {usesImagery && imageReady && activeSurfaceTexture?.attribution && (
+              <div className={styles.surfaceAttribution}>{activeSurfaceTexture.attribution}</div>
+            )}
           </div>
-          {usesImagery && imageReady && renderSurfaceTextureOption?.attribution && (
-            <div className={styles.surfaceAttribution}>{renderSurfaceTextureOption.attribution}</div>
-          )}
         </div>
         <aside ref={settingsPanel} className={styles.terrainInspector} aria-label="地块设置"
-          data-floating={Boolean(settingsPosition.position)} data-front={frontPanel === "settings"}
-          style={settingsPosition.position} onPointerDownCapture={() => setFrontPanel("settings")}>
+          data-floating={Boolean(settingsPosition.position) && !inspectorCollapsed} data-front={frontPanel === "settings"}
+          style={inspectorCollapsed ? undefined : settingsPosition.position} onPointerDownCapture={() => setFrontPanel("settings")}>
           <div className={styles.inspectorHandle}>
             <button className={styles.panelHandle} type="button" aria-label="移动地块设置"
               title="拖动地块设置，靠近左侧或右侧松手可吸附" {...settingsPosition.handle}>
@@ -2582,29 +2570,20 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
               title="恢复地块设置位置" aria-label="恢复地块设置位置" onClick={settingsPosition.reset}>
               <RotateCcw size={14} aria-hidden="true" />
             </button>}
+            <button className={styles.inspectorCollapse} type="button" aria-expanded={!inspectorCollapsed}
+              aria-label={inspectorCollapsed ? "展开地块设置" : "收起地块设置"}
+              title={inspectorCollapsed ? "展开地块设置" : "收起地块设置"}
+              onClick={() => setInspectorCollapsed(current => !current)}>
+              <CollapseIcon size={18} aria-hidden="true" />
+            </button>
           </div>
           <button className={styles.compactToggle} type="button" onClick={() => setCompactSettings(false)}>返回地块预览</button>
-          <div className={styles.inspectorNav} role="group" aria-label="地块设置类别">
-            <button type="button" aria-pressed={inspector === "surface"} onClick={() => setInspector("surface")}>地表制图</button>
-            <button type="button" aria-pressed={inspector === "render"} onClick={() => setInspector("render")}>渲染</button>
-            <button type="button" aria-pressed={inspector === "export"} onClick={() => setInspector("export")}>出图</button>
-          </div>
-          <section className={`${styles.inspectorPanel} ${styles.surfaceTextureControl}${inBasemap ? ` ${styles.basemapSettings}` : ""}`}
-            aria-label="地表制图" hidden={inspector !== "surface"}>
-          <div className={styles.settingsNav} role="group" aria-label="地表制图分组">
-            {([
-              { id: "base", label: "底图", available: true },
-              { id: "water", label: "水系与海洋", available: isAtlas(surfaceRenderMode) && surfaceRenderMode !== "raw" },
-              { id: "urban", label: "建筑", available: canReadBuildings },
-              { id: "roads", label: "路网", available: canReadBuildings && !!urbanData?.roads.length },
-            ] as const).filter(({ available }) => available).map(({ id, label }) => (
-              <button key={id} type="button" aria-pressed={surfacePanel === id} onClick={() => setSurfacePanel(id)}>{label}</button>
-            ))}
-          </div>
-          {inBasemap && <>
-          {surfaceTextureOptions.length > 0 && <>
-          <h3 className={styles.basemapHeading}>底图来源</h3>
-          <div className={styles.surfaceTextureModes} role="group" aria-label="底图来源">
+          <div className={styles.inspectorPanel}>
+          <section className={`${styles.inspectorPageSection} ${styles.surfaceTextureControl}`} aria-label="地表制图">
+          <h2 className={styles.inspectorPageTitle}><MapIcon size={18} aria-hidden="true" /> 地表制图</h2>
+          {surfaceTextureOptions.length > 1 && <div className={`${styles.inspectorQuickBlock} ${styles.inspectorSourceRow}`}>
+            <div className={styles.inspectorQuickLabel}>底图来源</div>
+            <div className={styles.surfaceTextureModes} role="group" aria-label="底图来源">
             {surfaceTextureOptions.map((option) => (
               <button
                 key={option.id}
@@ -2619,70 +2598,121 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
                 {option.label}
               </button>
             ))}
-          </div>
-          </>}
-            <h3 className={styles.basemapHeading}>卫星调色</h3>
-            <div className={styles.settingsNav}>
-              <button type="button" disabled={!canAdjustSatellite}
-                onClick={() => setAtlas(current => ({ ...current, ...cartographicSatellite }))}>套用制图卫星</button>
-              <button type="button" disabled={!canAdjustSatellite}
-                onClick={() => setAtlas(current => ({ ...current, ...originalSatellite }))}>恢复原始色彩</button>
             </div>
-            <label>对比度 {Math.round(atlas.satelliteContrast * 100)}%
-              <input type="range" aria-label="卫星影像对比度" min=".8" max="1.8" step=".05" value={atlas.satelliteContrast}
-                disabled={!canAdjustSatellite}
-                onChange={event => setAtlas(current => ({ ...current, satelliteContrast: Number(event.target.value) }))} />
-            </label>
-            <label>饱和度 {Math.round(atlas.satelliteSaturation * 100)}%
-              <input type="range" aria-label="卫星影像饱和度" min="0" max="2" step=".05" value={atlas.satelliteSaturation}
-                disabled={!canAdjustSatellite}
-                onChange={event => setAtlas(current => ({ ...current, satelliteSaturation: Number(event.target.value) }))} />
-            </label>
-            {([["lift", "暗部提亮"], ["detail", "影像纹理"]] as const).map(([key, label]) => (
-              <label key={key}>{label} {Math.round(atlas[key] * 100)}%
-                <input type="range" aria-label={label} min="0" max="1" step=".05" value={atlas[key]}
-                  disabled={!canAdjustSatellite} onChange={event => setAtlas(current => ({ ...current, [key]: Number(event.target.value) }))} />
-              </label>
-            ))}
-            {canAdjustSatellite && surfaceRenderMode === "ramp" && atlas.overlay === 0 && <small>当前卫星叠加为 0%，调色会在叠加卫星纹理时显示。</small>}
-          <h3 className={styles.basemapHeading}>地形效果</h3>
-          <div className={`${styles.surfaceRenderModes} ${styles.terrainEffectModes}`} role="group" aria-label="地形效果">
+          </div>}
+          {canAdjustSatellite && <SatelliteAdjustments group={inspectorGroup} atlas={atlas}
+            modeNote={demGrayMode ? "退出灰模后可看到卫星调色。"
+              : showAtlasControls && atlas.soloShade ? "取消「单看山体阴影」后可看到卫星调色。"
+                : showAtlasControls && atlas.overlay === 0 ? "调高 DEM 色带的卫星叠加档位后可看到调色。" : undefined}
+            onChange={settings => setAtlas(current => ({ ...current, ...settings }))} />}
+          <div className={styles.inspectorQuickBlock}>
+            <div className={styles.inspectorQuickLabel}>地形样式</div>
+            <div className={`${styles.surfaceRenderModes} ${styles.terrainEffectModes}`} role="group" aria-label="地形样式">
             {terrainEffects.map(({ mode, label, requiresImage }) => {
               const active = !demGrayMode && surfaceRenderMode === mode;
               return <button key={mode} type="button" aria-pressed={active}
                 className={active ? styles.activeSurfaceRenderMode : ""}
                 disabled={requiresImage && !surfaceTextureOptions.length}
-                onClick={() => selectSurfaceMode(active ? (surfaceTextureOptions.length ? "raw" : "ramp") : mode)}>
+                onClick={() => selectSurfaceMode(active ? "raw" : mode)}>
                 {label}
               </button>;
             })}
+            </div>
+            {demGrayMode ? <small className={styles.buildingStatus} role="status">当前为灰模，点选地形样式可退出。</small>
+              : (surfaceStatus || surfaceRenderMode === "raw") &&
+                <small role="status">{surfaceStatus || "当前显示卫星底图。"}</small>}
           </div>
-          {demGrayMode ? <small className={styles.buildingStatus} role="status">当前为灰模，选择底图可退出灰模。</small>
-            : <small className={styles.surfaceInspectorNotice} role="status">{surfaceStatus}</small>}
+          {showAtlasControls && <>
+            <div className={styles.inspectorQuickBlock}>
+              <MountainRampPicker compact selected={atlas.ramp} custom={atlas.customRamp}
+                onSelect={ramp => setAtlas(current => ({ ...current, ramp }))}
+                onEdit={(customRamp, expectedDraft) => setAtlas(current =>
+                  expectedDraft && (current.ramp !== "custom" || current.customRamp !== expectedDraft)
+                    ? current : { ...current, ramp: "custom", customRamp })} />
+              {canAdjustSatellite && <OverlaySlider label="卫星叠加" opacity={atlas.overlay} disabled={!imageReady}
+                onChange={overlay => setAtlas(current => ({ ...current, overlay }))} />}
+            </div>
+            <HillshadeAdjustments group={inspectorGroup} atlas={atlas}
+              onChange={settings => setAtlas(current => ({ ...current, ...settings }))} />
           </>}
-          {surfacePanel === "roads" && !!urbanData?.roads.length && (
-              <fieldset className={styles.hydroControls}>
-                <legend>路网</legend>
-                <label><input type="checkbox" checked={urban.roads} onChange={e => setUrban({...urban, roads:e.target.checked})}/>显示路网</label>
-                {urbanData.roads.some(road => road.rank === 2) && <label><input type="checkbox" checked={urban.localRoads}
-                  disabled={!urban.roads} onChange={e => setUrban({...urban, localRoads:e.target.checked})}/>显示街巷</label>}
-                <label>道路强度 {Math.round(100 * urban.roadStrength)}%
-                  <input type="range" min="0.1" max="1" step="0.01" aria-label="道路强度" value={urban.roadStrength}
-                    disabled={!urban.roads} onChange={e => setUrban({...urban, roadStrength:Number(e.target.value)})}/>
+          {surfaceRenderMode === "grid" && <div className={styles.inspectorQuickBlock}>
+            <div className={`${styles.surfaceColorControls} ${styles.gridColorControls}`}>
+              {([
+                ["线色", "网格线色", gridLineColor, setGridLineColor],
+                ["底色", "网格底色", gridFillColor, setGridFillColor],
+                ["块面", "网格块面色", gridPatchColor, setGridPatchColor],
+                ["水体", "水体颜色", waterColor, setWaterColor],
+              ] as const).map(([label, name, color, update]) => (
+                <label key={name}>
+                  <span>{label}</span>
+                  <input type="color" aria-label={name} value={color} onChange={event => update(event.target.value)} />
                 </label>
-                <small>桥面标高为示意</small>
-              </fieldset>
-          )}
-          {surfacePanel === "urban" && canReadBuildings && <div className={styles.urbanControls}>
-              <fieldset className={styles.hydroControls}>
-                <legend>建筑</legend>
-                <label><input type="checkbox" checked={urban.buildings} onChange={e => {
-                  setUrban({...urban, buildings:e.target.checked});
-                  if (e.target.checked) {
+              ))}
+            </div>
+            <OverlaySlider label="网格叠加" opacity={gridOpacity} disabled={!imageReady} onChange={setGridOpacity} />
+            <AdvancedSettings group={inspectorGroup} label="网格高级设置">
+              <SteppedAdjustment label="水体强度" levels={waterStrengthLevels} value={waterOpacity}
+                format={value => `${value.toFixed(2)}×`} onChange={setWaterOpacity} />
+              <SteppedAdjustment label="面片大小" levels={facetSizeLevels} value={facetSize}
+                format={value => `${value} px`} onChange={setFacetSize} />
+            </AdvancedSettings>
+          </div>}
+          {surfaceRenderMode === "contour" && <div className={styles.inspectorQuickBlock}>
+            <div className={`${styles.surfaceColorControls} ${styles.gridColorControls} ${styles.contourQuickControls}`}>
+              <label>
+                <span>线色</span>
+                <input type="color" aria-label="等高线线色" value={contourLineColor}
+                  onChange={event => setContourLineColor(event.target.value)} />
+              </label>
+              <label className={styles.overlaySlider}>
+                <span><span>高程字号</span><span>{contourLabelScale.toFixed(1)}×</span></span>
+                <input type="range" aria-label="高程字号" min="0.5" max="1.5" step="0.1" value={contourLabelScale}
+                  onChange={event => setContourLabelScale(Number(event.target.value))} />
+              </label>
+            </div>
+            <OverlaySlider label="等高线不透明度" opacity={contourOpacity} onChange={setContourOpacity} />
+            <AdvancedSettings group={inspectorGroup} label="等高线高级设置">
+              <div className={styles.surfaceRenderModes} role="group" aria-label="等高线底图">
+                {([["hypso", "地形设色"], ["map", "真实地图"]] as const).map(([mode, label]) => (
+                  <button key={mode} type="button" aria-pressed={contourBasemap === mode}
+                    className={contourBasemap === mode ? styles.activeSurfaceRenderMode : ""}
+                    onClick={() => setContourBasemap(mode)}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <label className={styles.urbanColor}>水体颜色
+                <input type="color" aria-label="水体颜色" value={waterColor}
+                  onChange={event => setWaterColor(event.target.value)} />
+              </label>
+              <SteppedAdjustment label="水体强度" levels={waterStrengthLevels} value={waterOpacity}
+                format={value => `${value.toFixed(2)}×`} onChange={setWaterOpacity} />
+            </AdvancedSettings>
+          </div>}
+          {(showAtlasControls || canReadBuildings) && <InspectorSection group={inspectorGroup} label="更多数据" icon={Layers}>
+          {showAtlasControls && <>
+            <InspectorSwitch label="叠加细等高线" checked={atlas.contours}
+              onChange={contours => setAtlas(current => ({ ...current, contours }))} />
+            <div className={styles.moreDataBlock}>
+            <div className={styles.inspectorQuickLabel}>水系与海洋</div>
+            <InspectorSwitch label="河流与湖泊" checked={atlas.water.inland}
+              onChange={inland => setAtlas(current => ({ ...current, water: { ...current.water, inland } }))} />
+            <InspectorSwitch label="海洋" checked={atlas.water.sea}
+              onChange={sea => setAtlas(current => ({ ...current, water: { ...current.water, sea } }))} />
+            <WaterPalettePicker water={atlas.water}
+              onChange={update => setAtlas(current => ({ ...current, water: update(current.water) }))} />
+            <small>{data.waterSource ?? "此选区未载入水域资料"}{data.waterSource && data.waterFeatures?.length===0 && !data.waterSource.includes("未取得") ? " · 本比例尺无水域要素" : ""}</small>
+            </div>
+          </>}
+          {canReadBuildings && <div className={styles.moreDataBlock}>
+              <div className={styles.inspectorQuickLabel}>建筑</div>
+                <InspectorSwitch label="显示建筑" checked={urban.buildings} onChange={buildings => {
+                  setUrban(current => ({ ...current, buildings }));
+                  if (buildings) {
                     setDemGrayMode(false);
                     setAtlas(current => current.soloShade ? { ...current, soloShade: false } : current);
                   }
-                }}/>显示建筑</label>
+                }} />
                 <label>疏密程度
                   <select aria-label="疏密程度" value={urban.buildingDensity} disabled={!urban.buildings}
                     onChange={e => setUrban({...urban, buildingDensity:Number(e.target.value) as BuildingDensity})}>
@@ -2696,293 +2726,60 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
                   <input type="color" value={urban.buildingColor} disabled={!urban.buildings}
                     onChange={e => setUrban({...urban, buildingColor:e.target.value})}/>
                 </label>
-              </fieldset>
-            <small className={styles.buildingStatus} role="status">{buildingStatus}</small>
+              <small className={styles.buildingStatus} role="status">{buildingStatus}</small>
           </div>}
-          {inBasemap && surfaceRenderMode === "ramp" && !demGrayMode && <>
-            <h3 className={styles.basemapHeading}>设色</h3>
-            <label>自定义预设
-              <select value={activeDemPreset?.id ?? ""} onChange={event => {
-                const preset = availableDemPresets.find(({ id }) => id === event.target.value);
-                if (!preset) return;
-                setAtlas(current => ({ ...current, ...preset.settings }));
-              }}>
-                <option value="" disabled>选择 DEM 预设</option>
-                {availableDemPresets.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
-              </select>
-            </label>
-          </>}
-          {isAtlas(surfaceRenderMode) && (
-            <>
-              {surfaceRenderMode !== "raw" && (
-                <>
-                  {surfacePanel === "water" && <fieldset className={styles.hydroControls}><legend>水系与海洋</legend>
-                    <div><label><input type="checkbox" checked={atlas.water.inland} onChange={e=>setAtlas({...atlas,water:{...atlas.water,inland:e.target.checked}})}/>河流与湖泊</label>
-                    <label><input type="checkbox" checked={atlas.water.sea} onChange={e=>setAtlas({...atlas,water:{...atlas.water,sea:e.target.checked}})}/>海洋</label></div>
-                    <label>水域配色<select value={atlas.water.palette} onChange={event => {
-                      const palette = event.target.value as WaterStyle["palette"];
-                      setAtlas(current => ({ ...current, water: { ...current.water, palette,
-                        customColors: palette === "custom" ? current.water.customColors ?? waterColors(current.water) : current.water.customColors } }));
-                    }}>
-                      {Object.entries(hydroPalettes).map(([id, p]) => <option key={id} value={id}>{p.name}</option>)}
-                      <option value="custom">自定义颜色</option>
-                    </select></label>
-                    {atlas.water.palette === "custom" && <div className={styles.waterColors}>
-                      {([["sea", "海面"], ["shore", "近岸"], ["lake", "湖泊"], ["river", "河流"], ["stream", "溪流"]] as const).map(([key, label]) =>
-                        <label key={key}>{label}<input type="color" value={waterColors(atlas.water)[key]} onChange={event => {
-                          const color = event.target.value;
-                          setAtlas(current => ({ ...current, water: { ...current.water, customColors: { ...waterColors(current.water), [key]: color } } }));
-                        }} /></label>)}
-                    </div>}
-                    <small>{data.waterSource ?? "此选区未载入水域资料"}{data.waterSource && data.waterFeatures?.length===0 && !data.waterSource.includes("未取得") ? " · 本比例尺无水域要素" : ""}</small>
-                  </fieldset>}
-                  {inBasemap && <>
-                  <MountainRampPicker selected={atlas.ramp} custom={atlas.customRamp}
-                    onSelect={ramp => setAtlas(current => ({ ...current, ramp }))}
-                    onEdit={(customRamp, expectedDraft) => setAtlas(current =>
-                      expectedDraft && (current.ramp !== "custom" || current.customRamp !== expectedDraft)
-                        ? current : { ...current, ramp: "custom", customRamp })} />
-                  <span>{Math.round(atlas.fixedRange?.[0] ?? displayGrid.minElevation)} m — {Math.round(atlas.fixedRange?.[1] ?? displayGrid.maxElevation)} m</span>
-                  <label><span><input type="checkbox" checked={!!atlas.fixedRange} onChange={e => setAtlas({...atlas, fixedRange:e.target.checked ? [displayGrid.minElevation,displayGrid.maxElevation] : undefined})}/> 锁定当前高程范围</span></label>
-                  {!imageReady && surfaceRenderMode !== "ramp" && <small>影像未就绪，暂用 DEM 设色</small>}
-                  </>}
-                </>
-              )}
-              {showBasemapAdjustments && <>
-                <label><span><input type="checkbox" checked={atlas.contours} onChange={e=>setAtlas({...atlas,contours:e.target.checked})}/> 叠加细等高线</span></label>
-                <small>高程采样 {gridLabel}　{data === originalData ? rasterStatus : "已编辑网格"}</small>
-                {surfaceTextureOptions.length > 0 && <>
-                  <label>叠加卫星纹理 {Math.round(atlas.overlay*100)}%
-                    <input aria-label="叠加不透明度" type="range" min="0" max="1" step="0.05" value={atlas.overlay}
-                      disabled={!imageReady} onChange={e=>setAtlas({...atlas,overlay:Number(e.target.value)})}/>
-                  </label>
-                  <label>叠加方式<select value={atlas.blend} onChange={e=>setAtlas({...atlas,blend:e.target.value as AtlasSettings["blend"]})}>
-                    <option value="source-over">正常</option><option value="multiply">正片叠底</option><option value="soft-light">柔光</option><option value="color">颜色（保留底层明暗）</option><option value="luminosity">明度（保留底层色相）</option>
-                  </select></label>
-                </>}
-              </>}
-              {showBasemapAdjustments && <>
-                <h3 className={styles.basemapHeading}>山影</h3>
-                <label><span><input type="checkbox" checked={atlas.soloShade} onChange={e=>setAtlas({...atlas,soloShade:e.target.checked})}/> 单看山体阴影</span></label>
-                <label>光源方位 {atlas.azimuth}°（北为 0°）<input aria-label="光源方位" type="range" min="0" max="360" step="5" value={atlas.azimuth} onChange={e=>setAtlas({...atlas,azimuth:Number(e.target.value)})}/></label>
-                <label>太阳高度 {atlas.altitude}°<input aria-label="太阳高度" type="range" min="10" max="85" value={atlas.altitude} onChange={e=>setAtlas({...atlas,altitude:Number(e.target.value)})}/></label>
-              </>}
-              {showBasemapAdjustments && ([
-                ["shade","山影强度"] as const,
-                ["landform","脊谷明暗"] as const,
-              ]).map(([key,label]) => <label key={key}>{label} {Math.round(atlas[key]*100)}%
-                <input aria-label={label} type="range" min="0" max="1" step="0.05" value={atlas[key]}
-                  onChange={e=>setAtlas({...atlas,[key]:Number(e.target.value)})}/>
-              </label>)}
-            </>
-          )}
-          {inBasemap && !isAtlas(surfaceRenderMode) && (
-            <div className={styles.surfaceColorControls}>
-              {surfaceRenderMode === "contour" ? (
-                <>
-                  <label>
-                    <span>线色</span>
-                    <input
-                      aria-label="等高线颜色"
-                      type="color"
-                      value={contourLineColor}
-                      onChange={(event) => setContourLineColor(event.target.value)}
-                    />
-                  </label>
-                  <label className={styles.surfaceWaterStrength}>
-                    <span>高程字号 {contourLabelScale.toFixed(1)}x</span>
-                    <input
-                      aria-label="等高线高程标注字号"
-                      type="range"
-                      min="0.5"
-                      max="1.5"
-                      step="0.1"
-                      value={contourLabelScale}
-                      onChange={(event) => setContourLabelScale(Number(event.target.value))}
-                    />
-                  </label>
-                  <div
-                    className={styles.surfaceRenderModes}
-                    role="group"
-                    aria-label="等高线底图"
-                    style={{ gridColumn: "1 / -1" }}
-                  >
-                    {[
-                      { value: "hypso", label: "地形设色" },
-                      { value: "map", label: "真实地图" },
-                    ].map((option) => (
-                      <button
-                        key={option.value}
-                        className={contourBasemap === option.value ? styles.activeSurfaceRenderMode : ""}
-                        type="button"
-                        onClick={() => setContourBasemap(option.value as "hypso" | "map")}
-                      >
-                        {option.label}
-                      </button>
-                    ))}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <label>
-                    <span>线色</span>
-                    <input
-                      aria-label="网格线色"
-                      type="color"
-                      value={gridLineColor}
-                      onChange={(event) => setGridLineColor(event.target.value)}
-                    />
-                  </label>
-                  <label>
-                    <span>底色</span>
-                    <input
-                      aria-label="网格底色"
-                      type="color"
-                      value={gridFillColor}
-                      onChange={(event) => setGridFillColor(event.target.value)}
-                    />
-                  </label>
-                  <label>
-                    <span>块面</span>
-                    <input
-                      aria-label="网格块面色"
-                      type="color"
-                      value={gridPatchColor}
-                      onChange={(event) => setGridPatchColor(event.target.value)}
-                    />
-                  </label>
-                </>
-              )}
-              <label>
-                <span>水体</span>
-                <input
-                  aria-label="水体颜色"
-                  type="color"
-                  value={waterColor}
-                  onChange={(event) => setWaterColor(event.target.value)}
-                />
-              </label>
-              <label className={styles.surfaceWaterStrength}>
-                <span>水体强度 {waterOpacity.toFixed(2)}x</span>
-                <input
-                  aria-label="水体设色强度"
-                  type="range"
-                  min="0.2"
-                  max="1"
-                  step="0.05"
-                  value={waterOpacity}
-                  onChange={(event) => setWaterOpacity(Number(event.target.value))}
-                />
-              </label>
-              {surfaceRenderMode !== "contour" && (
-                <label className={styles.surfaceFacetSize}>
-                  <span>面片大小 {facetSize.toFixed(0)}px</span>
-                  <input
-                    aria-label="地形面片大小"
-                    type="range"
-                    min="8"
-                    max="42"
-                    step="1"
-                    value={facetSize}
-                    onChange={(event) => setFacetSize(Number(event.target.value))}
-                  />
+          {canReadBuildings && !!urbanData?.roads.length && (
+              <div className={styles.moreDataBlock}>
+                <div className={styles.inspectorQuickLabel}>路网</div>
+                <InspectorSwitch label="显示路网" checked={urban.roads}
+                  onChange={roads => setUrban(current => ({ ...current, roads }))} />
+                {urbanData.roads.some(road => road.rank === 2) && <InspectorSwitch label="显示街巷" checked={urban.localRoads}
+                  disabled={!urban.roads} onChange={localRoads => setUrban(current => ({ ...current, localRoads }))} />}
+                <label>道路强度 {Math.round(100 * urban.roadStrength)}%
+                  <input type="range" min="0.1" max="1" step="0.01" aria-label="道路强度" value={urban.roadStrength}
+                    disabled={!urban.roads} onChange={e => setUrban({...urban, roadStrength:Number(e.target.value)})}/>
                 </label>
-              )}
-            </div>
-          )}
-          </section>
-          <section className={`${styles.inspectorPanel} ${styles.surfaceTextureControl} ${styles.outputSettings}`} aria-label="出图" hidden={inspector !== "export"}>
-            <div className={`${styles.surfaceRenderModes} ${styles.outputToggles}`} role="group" aria-label="出图显示设置">
-              <button type="button" className={demGrayMode ? styles.activeSurfaceRenderMode : ""} aria-pressed={demGrayMode} disabled={Boolean(exportQuality) || blenderBusy}
-                onClick={() => setDemGrayMode(current => !current)}>灰模 · {demGrayMode ? "开" : "关"}</button>
-              <button type="button" className={rockTexturesEnabled ? styles.activeSurfaceRenderMode : ""} aria-label="岩层贴图" aria-pressed={rockTexturesEnabled}
-                disabled={Boolean(exportQuality) || blenderBusy}
-                onClick={() => {
-                  const enabled = !rockTexturesEnabled;
-                  rockTexturesEnabledRef.current = enabled;
-                  setRockTexturesEnabled(enabled);
-                  rockPreviewsRef.current.forEach(preview => applyRockPreview(preview, enabled));
-                  needsDraw.current = true;
-                }}>岩层贴图 · {rockTexturesEnabled ? "开" : "关"}</button>
-            </div>
-            <label>图片格式
-              <select value={imageFormat} disabled={Boolean(exportQuality) || blenderBusy}
-                onChange={event => setImageFormat(event.target.value as ImageFormat)}>
-                {Object.entries(imageFormats).map(([id, format]) => <option key={id} value={id}>{format.label}</option>)}
-              </select>
-            </label>
-            {imageFormat === "jpg" && <small>JPG 会把透明区域填成白色。</small>}
-            <div className={styles.surfaceRenderModes} role="group" aria-label="出图方式">
-              <button type="button" disabled={Boolean(exportQuality) || blenderBusy} onClick={() => exportImage("normal")}>
-                {exportQuality === "normal" ? "导出中…" : "普通级"}
-              </button>
-              <button type="button" disabled={Boolean(exportQuality) || blenderBusy} onClick={() => exportImage("publication")}>
-                {exportQuality === "publication" ? "导出中…" : "出版级"}
-              </button>
-              <button type="button" disabled={staticSite || blenderBusy || Boolean(exportQuality) || waitingForBuildings}
-                onClick={renderInBlender}>{blenderBusy ? "渲染中…" : "Blender 出图"}</button>
-            </div>
-            {staticSite && <small>Blender 出图请使用本机 GeoStudio。</small>}
-            {!staticSite && waitingForBuildings && <small>正在读取建筑，读完后即可使用 Blender 出图。</small>}
-            {blenderResult?.block === data && blenderResult.demGrayMode === demGrayMode && blenderResult.urban === urban && blenderResult.urbanData === urbanData && <div>
-              <span>渲染网格 {blenderResult.meshLabel} · </span>
-              <span>{blenderResult.rockTexturesEnabled ? "岩层贴图开" : "纯色切面"}</span>
-              <div className={styles.outputResult}>
-                <a href={blenderResult.url} target="_blank" rel="noreferrer">查看成图</a>
-                <a href={blenderResult.url} download={`GeoStudio-terrain.${blenderResult.format}`}>保存 {imageFormats[blenderResult.format].label}</a>
+                <small>桥面标高为示意</small>
               </div>
-            </div>}
-            {blenderError && <span role="alert">{blenderError}</span>}
+          )}
+          </InspectorSection>}
           </section>
-          <section className={`${styles.inspectorPanel} ${styles.renderSettings}`} aria-label="渲染" hidden={inspector !== "render"}>
-      <div className={styles.renderControls}>
-        <div>
-          <h3 className={styles.basemapHeading}>相机</h3>
-          <div className={styles.renderPresets}>
+          <section className={`${styles.inspectorPageSection} ${styles.surfaceTextureControl}`} aria-label="渲染">
+            <h2 className={styles.inspectorPageTitle}><Sun size={18} aria-hidden="true" /> 渲染</h2>
+        <div className={styles.inspectorQuickBlock}>
+          <div className={styles.inspectorQuickLabel}>相机</div>
+          <div className={styles.renderPresets} role="group" aria-label="相机预设">
             {cameraPresets.map(preset => (
               <button key={preset.label} type="button"
                 aria-pressed={viewAngles.azimuth === preset.azimuth && viewAngles.altitude === preset.altitude}
                 onClick={() => updateCamera(preset.azimuth, preset.altitude)}>{preset.label}</button>
             ))}
           </div>
-          <label>相机方位 {viewAngles.azimuth}°
-            <input type="range" min="0" max="359" value={viewAngles.azimuth}
-              onChange={event => updateCamera(Number(event.target.value), viewAngles.altitude)} />
-          </label>
-          <label>相机俯角 {viewAngles.altitude}°
-            <input type="range" min="4" max="90" value={viewAngles.altitude}
-              onChange={event => updateCamera(viewAngles.azimuth, Number(event.target.value))} />
-          </label>
         </div>
-        <div>
-          <h3 className={styles.basemapHeading}>灯光</h3>
-          <div className={styles.renderPresets}>
+        <div className={styles.inspectorQuickBlock}>
+          <div className={styles.inspectorQuickLabel}>灯光</div>
+          <div className={styles.renderPresets} role="group" aria-label="灯光预设">
             {lightingPresets.map(({ label, ...preset }) => (
               <button key={label} type="button"
                 aria-pressed={lightingFields.every(({ key }) => lighting[key] === preset[key])}
                 onClick={() => updateLighting(preset)}>{label}</button>
             ))}
           </div>
+          <AdvancedSettings group={inspectorGroup} label="灯光高级设置">
           {lightingFields.map(({ key, label, min, max, step, unit }) => (
             <label key={key}>{label} {lighting[key]}{unit}
               <input type="range" min={min} max={max} step={step} value={lighting[key]}
                 onChange={event => updateLighting({ ...lighting, [key]: Number(event.target.value) })} />
             </label>
           ))}
+          </AdvancedSettings>
         </div>
-        <div>
-          <h3 className={styles.basemapHeading}>DEM</h3>
-          <label title="整体抬高地表起伏">DEM 强化 {verticalExaggeration.toFixed(1)}x
-            <input
-              aria-label="DEM 强化"
-              type="range"
-              min="0.8"
-              max="4"
-              step="0.1"
-              value={verticalExaggeration}
-              onChange={(event) => setVerticalExaggeration(Number(event.target.value))}
-            />
-          </label>
+        <InspectorSection group={inspectorGroup} label="DEM 强化" icon={Mountain} value={`${verticalExaggeration.toFixed(1)}×`}>
+          <SteppedAdjustment label="DEM 强化" levels={demExaggerationLevels} value={verticalExaggeration}
+            format={value => `${value.toFixed(1)}×`} onChange={setVerticalExaggeration} />
+        </InspectorSection>
+        <InspectorSection group={inspectorGroup} label="DEM 局部调整" icon={SlidersHorizontal}
+          value={brush.mode ? "画笔启用" : history?.length ? `已编辑 ${history.length} 笔` : undefined}>
         <DemProcessingPanel
           settings={brush}
           onChange={setBrush}
@@ -2998,9 +2795,55 @@ export default function TerrainBlock3D({ data: originalData, onReturnToMap }: Te
             setBrushMessage("");
           }}
         />
-        </div>
-      </div>
+        </InspectorSection>
           </section>
+          <section className={`${styles.inspectorPageSection} ${styles.surfaceTextureControl} ${styles.outputSettings}`} aria-label="出图">
+            <h2 className={styles.inspectorPageTitle}><Download size={18} aria-hidden="true" /> 出图</h2>
+            <div className={styles.outputActions}>
+              <label>格式
+                <select value={imageFormat} disabled={Boolean(exportQuality) || blenderBusy}
+                  onChange={event => setImageFormat(event.target.value as ImageFormat)}>
+                  {Object.entries(imageFormats).map(([id, format]) => <option key={id} value={id}>{format.label}</option>)}
+                </select>
+              </label>
+              {imageFormat === "jpg" && <small>JPG 会把透明区域填成白色。</small>}
+              <div className={styles.surfaceRenderModes} role="group" aria-label="出图方式">
+                <button type="button" disabled={Boolean(exportQuality) || blenderBusy} onClick={() => exportImage("normal")}>
+                  {exportQuality === "normal" ? "导出中…" : "普通级"}
+                </button>
+                <button type="button" disabled={Boolean(exportQuality) || blenderBusy} onClick={() => exportImage("publication")}>
+                  {exportQuality === "publication" ? "导出中…" : "出版级"}
+                </button>
+                <button type="button" disabled={staticSite || blenderBusy || Boolean(exportQuality) || waitingForBuildings}
+                  onClick={renderInBlender}>{blenderBusy ? "渲染中…" : "Blender 出图"}</button>
+              </div>
+              {staticSite && <small>Blender 出图请使用本机 GeoStudio。</small>}
+              {!staticSite && waitingForBuildings && <small>正在读取建筑，读完后即可使用 Blender 出图。</small>}
+            </div>
+            <div className={`${styles.surfaceRenderModes} ${styles.outputToggles}`} role="group" aria-label="出图显示设置">
+              <button type="button" className={demGrayMode ? styles.activeSurfaceRenderMode : ""} aria-pressed={demGrayMode} disabled={Boolean(exportQuality) || blenderBusy}
+                onClick={() => setDemGrayMode(current => !current)}>灰模 · {demGrayMode ? "开" : "关"}</button>
+              <button type="button" className={rockTexturesEnabled ? styles.activeSurfaceRenderMode : ""} aria-label="岩层贴图" aria-pressed={rockTexturesEnabled}
+                disabled={Boolean(exportQuality) || blenderBusy}
+                onClick={() => {
+                  const enabled = !rockTexturesEnabled;
+                  rockTexturesEnabledRef.current = enabled;
+                  setRockTexturesEnabled(enabled);
+                  rockPreviewsRef.current.forEach(preview => applyRockPreview(preview, enabled));
+                  needsDraw.current = true;
+                }}>岩层贴图 · {rockTexturesEnabled ? "开" : "关"}</button>
+            </div>
+            {blenderResult?.block === data && blenderResult.demGrayMode === demGrayMode && blenderResult.urban === urban && blenderResult.urbanData === urbanData && <div>
+              <span>渲染网格 {blenderResult.meshLabel} · </span>
+              <span>{blenderResult.rockTexturesEnabled ? "岩层贴图开" : "纯色切面"}</span>
+              <div className={styles.outputResult}>
+                <a href={blenderResult.url} target="_blank" rel="noreferrer">查看成图</a>
+                <a href={blenderResult.url} download={`GeoStudio-terrain.${blenderResult.format}`}>保存 {imageFormats[blenderResult.format].label}</a>
+              </div>
+            </div>}
+            {blenderError && <span role="alert">{blenderError}</span>}
+          </section>
+          </div>
         </aside>
       </div>
     </div>

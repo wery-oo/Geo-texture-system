@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { mountainRamps, rampGradient, rampPositions, resolveRamp, type ColorRamp, type Ramp } from "../lib/atlas-surface";
 import { loadSavedRamps, type SavedRamp } from "../lib/saved-ramps";
 import styles from "./MapSelector.module.css";
@@ -6,13 +6,16 @@ import styles from "./MapSelector.module.css";
 const builtInIds = Object.keys(mountainRamps) as (keyof typeof mountainRamps)[];
 
 type Props = {
+  compact?: boolean;
   selected: Ramp;
   custom?: ColorRamp & { name?: string };
   onSelect: (id: Ramp) => void;
   onEdit: (ramp: ColorRamp & { name?: string }, expectedDraft?: ColorRamp) => void;
 };
 
-export default function MountainRampPicker({ selected, custom, onSelect, onEdit }: Props) {
+export default function MountainRampPicker({ compact, selected, custom, onSelect, onEdit }: Props) {
+  const pickerId = useId();
+  const [showEditor, setShowEditor] = useState(false);
   const menu = useRef<HTMLDetailsElement>(null);
   const trigger = useRef<HTMLElement>(null);
   const current = resolveRamp(selected, custom);
@@ -80,20 +83,61 @@ export default function MountainRampPicker({ selected, custom, onSelect, onEdit 
     editDraft({ colors, stops });
   }
 
-  return <div className={styles.rampPicker}>
-    <span>山地色带 · {builtInIds.length + saved.length} 条</span>
-    <details ref={menu} onToggle={e => {
-      if (e.currentTarget.open) loadSavedRamps().then(setSaved).catch(() => {});
+  const editor = (
+    <div className={styles.rampStops}>
+      <small>从低海拔到高海拔排列，点击色块改色。</small>
+      {current.colors.map((color, i) => {
+        const interior = i > 0 && i < positions.length - 1;
+        const percent = Math.round(positions[i] * 100);
+        return <div key={i} className={styles.rampStop}>
+            <input type="color" aria-label={`色标 ${i + 1} 颜色`} value={color} onInput={event => {
+              const nextColor = event.currentTarget.value;
+              editDraft({ colors: current.colors.map((c, n) => n === i ? nextColor : c), stops: positions });
+            }} />
+          <span>{percent}%</span>
+          {interior ? <>
+            <input type="range" aria-label={`色标 ${i + 1} 位置`} value={percent}
+              min={Math.floor(positions[i - 1] * 100 + .00001) + 1}
+              max={Math.ceil(positions[i + 1] * 100 - .00001) - 1}
+              onChange={e => editDraft({ colors: current.colors, stops: positions.map((p, n) => n === i ? Number(e.target.value) / 100 : p) })} />
+            <button type="button" aria-label={`删除色标 ${i + 1}`} onClick={() =>
+              editDraft({ colors: current.colors.filter((_, n) => n !== i), stops: positions.filter((_, n) => n !== i) })}>删除</button>
+          </> : <span>{i === 0 ? "最低处" : "最高处"}</span>}
+        </div>;
+      })}
+      <button type="button" disabled={gaps[left] < .019999} onClick={addStop}>添加色标</button>
+      {draft && (naming ? <form className={styles.rampSave} onSubmit={e => { e.preventDefault(); void saveDraft(); }}>
+        <label>预设名称<input autoFocus value={name} onChange={e => { setName(e.target.value); setMessage(""); }} /></label>
+        <button type="submit" disabled={saving}>保存</button>
+        <button type="button" disabled={saving} onClick={() => { setNaming(false); setName(""); setMessage(""); }}>取消</button>
+      </form> : <button type="button" onClick={() => { setNaming(true); setMessage(""); }}>保存为预设</button>)}
+      {message && <small role="status">{message}</small>}
+    </div>
+  );
+
+  return <div className={`${styles.rampPicker}${compact ? ` ${styles.compactRampPicker}` : ""}`}>
+    {!compact && <span>山地色带 · {builtInIds.length + saved.length} 条</span>}
+    <details ref={menu} onToggle={event => {
+      if (event.currentTarget.open) loadSavedRamps().then(setSaved).catch(() => {});
+      else setShowEditor(false);
     }} onKeyDown={e => {
       if (e.key === "Escape" && menu.current?.open) { e.preventDefault(); closeMenu(); }
     }}>
       <summary ref={trigger} aria-label={`山地色带，当前为${title}`}>
         <span className={styles.rampChoice}>
-          <span>{title}</span>
+          <span>{compact ? `色带 · ${title}` : title}</span>
           <span className={styles.rampSwatch} style={{ background: rampGradient(current) }} />
         </span>
       </summary>
       <div className={styles.rampOptions} aria-label="可选色带" role="group">
+        {compact && <button type="button" className={styles.rampCustomOption}
+          aria-expanded={showEditor} aria-controls={pickerId} onClick={event => {
+            event.currentTarget.parentElement?.scrollTo({ top: 0 });
+            setShowEditor(value => !value);
+          }}>
+          自定义色带
+        </button>}
+        {compact && showEditor ? <div id={pickerId} className={styles.rampEditorContent}>{editor}</div> : <>
         {saved.map(preset => <button key={"saved-" + preset.name} type="button" className={styles.rampChoice}
           aria-pressed={selected === "custom" && custom?.name === preset.name}
           onClick={() => { onEdit(preset); closeMenu(); }}>
@@ -105,37 +149,12 @@ export default function MountainRampPicker({ selected, custom, onSelect, onEdit 
           <span>{mountainRamps[id].name}</span>
           <span className={styles.rampSwatch} style={{ background: rampGradient(resolveRamp(id, custom)) }} />
         </button>)}
+        </>}
       </div>
     </details>
-    <details className={styles.rampEditor}>
+    {!compact && <details className={styles.rampEditor}>
       <summary>自定义色带</summary>
-      <div className={styles.rampStops}>
-        <small>从低海拔到高海拔排列，点击色块改色。</small>
-        {current.colors.map((color, i) => {
-          const interior = i > 0 && i < positions.length - 1;
-          const percent = Math.round(positions[i] * 100);
-          return <div key={i} className={styles.rampStop}>
-            <input type="color" aria-label={`色标 ${i + 1} 颜色`} value={color} onChange={e =>
-              editDraft({ colors: current.colors.map((c, n) => n === i ? e.target.value : c), stops: positions })} />
-            <span>{percent}%</span>
-            {interior ? <>
-              <input type="range" aria-label={`色标 ${i + 1} 位置`} value={percent}
-                min={Math.floor(positions[i - 1] * 100 + .00001) + 1}
-                max={Math.ceil(positions[i + 1] * 100 - .00001) - 1}
-                onChange={e => editDraft({ colors: current.colors, stops: positions.map((p, n) => n === i ? Number(e.target.value) / 100 : p) })} />
-              <button type="button" aria-label={`删除色标 ${i + 1}`} onClick={() =>
-                editDraft({ colors: current.colors.filter((_, n) => n !== i), stops: positions.filter((_, n) => n !== i) })}>删除</button>
-            </> : <span>{i === 0 ? "最低处" : "最高处"}</span>}
-          </div>;
-        })}
-        <button type="button" disabled={gaps[left] < .019999} onClick={addStop}>添加色标</button>
-        {draft && (naming ? <form className={styles.rampSave} onSubmit={e => { e.preventDefault(); void saveDraft(); }}>
-          <label>预设名称<input autoFocus value={name} onChange={e => { setName(e.target.value); setMessage(""); }} /></label>
-          <button type="submit" disabled={saving}>保存</button>
-          <button type="button" disabled={saving} onClick={() => { setNaming(false); setName(""); setMessage(""); }}>取消</button>
-        </form> : <button type="button" onClick={() => { setNaming(true); setMessage(""); }}>保存为预设</button>)}
-        {message && <small role="status">{message}</small>}
-      </div>
-    </details>
+      {editor}
+    </details>}
   </div>;
 }

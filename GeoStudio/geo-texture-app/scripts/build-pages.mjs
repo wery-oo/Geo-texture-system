@@ -11,10 +11,6 @@ if (!/^pk\./.test(process.env.NEXT_PUBLIC_MAPBOX_TOKEN ?? "")) {
   throw new Error("Configure a public NEXT_PUBLIC_MAPBOX_TOKEN for the Pages build.");
 }
 
-const maps = spawnSync(process.execPath, [path.join(app, "scripts", "fetch-rock-maps.mjs")], { stdio: "inherit" });
-if (maps.error) throw maps.error;
-if (maps.status !== 0) throw new Error("The Pages build requires a complete rock material library.");
-
 const cache = path.join(app, ".next", "pages-build");
 await mkdir(cache, { recursive: true });
 const staging = await mkdtemp(path.join(cache, "geostudio-pages-"));

@@ -8,7 +8,7 @@ import MapSelector from "./MapSelector";
 import styles from "./MainApp.module.css";
 
 export default function MainApp() {
-  const [activeMode, setActiveMode] = useState<"cloud" | "local">("cloud");
+  const [svgMode, setSvgMode] = useState(false);
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const [selectedEra, setSelectedEra] = useState<string | null>(null);
   const [selectedLithology, setSelectedLithology] = useState<string | null>(null);
@@ -16,21 +16,19 @@ export default function MainApp() {
   return (
     <div className={styles.appContainer}>
       <TopNav
-        activeMode={activeMode}
-        onModeChange={(mode) => {
-          if (mode === activeMode) return;
-          setActiveMode(mode);
-          setResourcesOpen(mode === "local");
-        }}
         resourcesOpen={resourcesOpen}
         onToggleResources={() => setResourcesOpen(open => !open)}
       />
       
       <div className={styles.contentArea}>
         <Sidebar
-          key={activeMode}
+          key={String(svgMode)}
           open={resourcesOpen}
-          svgMode={activeMode === "local"}
+          svgMode={svgMode}
+          onToggleSvgMode={() => {
+            setSvgMode(!svgMode);
+            setResourcesOpen(!svgMode);
+          }}
           selectedEra={selectedEra} 
           onSelectEra={setSelectedEra} 
           selectedLithology={selectedLithology}
@@ -38,13 +36,14 @@ export default function MainApp() {
         />
         
         <main className={styles.mainViewer}>
-          {activeMode === "local" ? (
+          <div className={styles.mapPane} hidden={svgMode}>
+            <MapSelector onSelectArea={() => setResourcesOpen(false)} />
+          </div>
+          {svgMode && (
             <ProfileViewer 
               selectedEra={selectedEra} 
               selectedLithology={selectedLithology} 
             />
-          ) : (
-            <MapSelector />
           )}
         </main>
       </div>

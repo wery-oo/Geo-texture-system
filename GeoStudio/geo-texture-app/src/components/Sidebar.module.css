@@ -14,6 +14,24 @@
   display: none;
 }
 
+.svgTool {
+  align-self: flex-start;
+  min-height: 36px;
+  margin: 8px 10px 0;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.svgTool:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
 .tabs {
   display: flex;
   padding: 10px;
